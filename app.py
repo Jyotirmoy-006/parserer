@@ -1,369 +1,861 @@
+"""
+app.py - Terminal 0: Command & Control Dashboard
+--------------------------------------------------
+Manages T1 through T6 as real subprocesses, streams live console output, 
+and surfaces:
+  - Paper Wallet & Live Trade Ledger (T4 / T6)
+  - Active Holdings & Live PnL Status (T6)
+  - T1 Hotlist
+  - Signal Track Record (T3 x T5)
+  - Per-Stock Search Modal
+
+Run with:
+    pip install fastapi uvicorn "redis>=5"
+    python app.py
+"""
+
 import asyncio
-import sys
 import json
+import os
+import sys
 import time
-import aiohttp
+
 import redis.asyncio as aioredis
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse
+
+# --------------------------------------------------------------------------
+# CONFIG
+# --------------------------------------------------------------------------
+REDIS_HOST = "localhost"
+REDIS_PORT = 6379
+DASHBOARD_PORT = 8080
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MAX_LOG_LINES = 300
+
+WORKERS = {
+    "quant": {"label": "Terminal 1 - Quant Agent", "script": "quant_agent.py"},
+    "news": {"label": "Terminal 2 - News Scraper", "script": "news_scraper.py"},
+    "sentiment": {"label": "Terminal 3 - Sentiment Agent", "script": "sentiment_agent.py"},
+    "risk": {"label": "Terminal 4 - Risk Agent", "script": "risk_agent.py"},
+    "evaluator": {"label": "Terminal 5 - Strategy Evaluator", "script": "strategy_evaluator.py"},
+    "execution": {"label": "Terminal 6 - Execution Agent", "script": "execution_agent.py"}
+}
 
 app = FastAPI(title="Quant Command & Control Desk")
 
-REDIS_HOST = "localhost"
-REDIS_PORT = 6379
+worker_states = {wid: False for wid in WORKERS}
+worker_logs = {wid: [] for wid in WORKERS}
+_processes = {wid: None for wid in WORKERS}
+_readers = {wid: None for wid in WORKERS}
 
-# State controls and thread-safe log buffers
-worker_states = {
-    "scraper": False,
-    "sentiment": False
-}
-scraper_logs = []
-sentiment_logs = []
+_redis_client = None
+_universe_cache = None
 
-def log_msg(worker: str, msg: str):
-    timestamp = time.strftime("%H:%M:%S")
-    formatted = f"[{timestamp}] {msg}"
-    if worker == "scraper":
-        scraper_logs.append(formatted)
-        if len(scraper_logs) > 40: scraper_logs.pop(0)
-    else:
-        sentiment_logs.append(formatted)
-        if len(sentiment_logs) > 40: sentiment_logs.pop(0)
 
-# ---------------------------------------------------------
-# BACKGROUND WORKER 1: REALISTIC MARKET SCRAPER / INGESTER
-# ---------------------------------------------------------
-async def scraper_worker_loop():
-    log_msg("scraper", "Initializing Market News Ingestion Worker...")
-    r = aioredis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, decode_responses=True)
-    
-    # Active stock universe rotation for real pipeline tracking
-    market_universe = [
-        {"symbol": "RELIANCE-EQ", "headlines": ["Reliance reports robust quarterly retail expansion numbers", "Strong oil-to-chem margins boost investor confidence"]},
-        {"symbol": "TCS-EQ", "headlines": ["TCS bags multi-million digital transformation agreement in Europe", "Attrition rates stabilize across major tech segments"]},
-        {"symbol": "INFY-EQ", "headlines": ["Infosys expands cloud infrastructure partnership frameworks", "Analyst consensus maintains cautious outlook on near-term discretionary spend"]},
-        {"symbol": "ADANIENSOL-EQ", "headlines": ["Adani Energy Solutions commissions new transmission lines", "Green energy capital expenditure targets on track"]},
-        {"symbol": "MARUTI-EQ", "headlines": ["Maruti Suzuki records double-digit domestic SUV volume growth", "Supply chain headwinds ease for electronic components"]}
-    ]
-    
+# --------------------------------------------------------------------------
+# SUBPROCESS MANAGEMENT
+# --------------------------------------------------------------------------
+def log_msg(worker_id: str, msg: str):
+    ts = time.strftime("%H:%M:%S")
+    buf = worker_logs[worker_id]
+    buf.append(f"[{ts}] {msg}")
+    if len(buf) > MAX_LOG_LINES:
+        del buf[0]
+
+
+async def _stream_output(worker_id: str, process: asyncio.subprocess.Process):
     try:
-        while worker_states["scraper"]:
-            log_msg("scraper", "Scanning live exchange feeds and news providers...")
-            
-            # Rotate items into the raw queue cleanly without log spam
-            for item in market_universe:
-                if not worker_states["scraper"]: break
-                await r.rpush("raw_news_queue", json.dumps(item))
-                log_msg("scraper", f"Dispatched news batch for {item['symbol']} -> Queue.")
-                await asyncio.sleep(2)
-                
-            log_msg("scraper", "Ingestion cycle complete. Entering 20s cooldown...")
-            for _ in range(20):
-                if not worker_states["scraper"]: break
-                await asyncio.sleep(1)
-                
+        assert process.stdout is not None
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", errors="replace").rstrip()
+            if text:
+                log_msg(worker_id, text)
     except Exception as e:
-        log_msg("scraper", f"Scraper error: {str(e)}")
+        log_msg(worker_id, f"[log-stream error] {e}")
     finally:
-        await r.aclose()
-        log_msg("scraper", "News scraper worker stopped cleanly.")
+        return_code = await process.wait()
+        log_msg(worker_id, f"Process exited with code {return_code}.")
+        worker_states[worker_id] = False
+        _processes[worker_id] = None
 
-# ---------------------------------------------------------
-# BACKGROUND WORKER 2: NATIVE OLLAMA GPU SENTIMENT AGENT
-# ---------------------------------------------------------
-async def sentiment_worker_loop():
-    log_msg("sentiment", "Initializing GPU Sentiment Agent (Llama-3)...")
-    r = aioredis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, decode_responses=True)
-    
+
+async def _start_worker(worker_id: str):
+    cfg = WORKERS[worker_id]
+    script_path = os.path.join(BASE_DIR, cfg["script"])
+    if not os.path.exists(script_path):
+        log_msg(worker_id, f"ERROR: {cfg['script']} not found next to app.py.")
+        return
+    if _processes[worker_id] is not None:
+        log_msg(worker_id, "Already running.")
+        return
+
+    log_msg(worker_id, f"Launching {cfg['script']} ...")
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+
     try:
-        while worker_states["sentiment"]:
-            queue_item = await r.blpop("raw_news_queue", timeout=1)
-            if not queue_item:
-                await asyncio.sleep(0.5)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-u", script_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            cwd=BASE_DIR,
+            env=env,
+        )
+    except OSError as e:
+        log_msg(worker_id, f"ERROR: failed to launch subprocess: {e}")
+        return
+
+    worker_states[worker_id] = True
+    _processes[worker_id] = process
+    _readers[worker_id] = asyncio.create_task(_stream_output(worker_id, process))
+
+
+def _stop_worker(worker_id: str):
+    process = _processes.get(worker_id)
+    if process and process.returncode is None:
+        process.terminate()
+        log_msg(worker_id, "Stop requested - terminating subprocess...")
+    worker_states[worker_id] = False
+
+
+# --------------------------------------------------------------------------
+# REDIS / DATA ACCESS
+# --------------------------------------------------------------------------
+async def get_redis():
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = aioredis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, decode_responses=True)
+    return _redis_client
+
+
+def load_universe():
+    global _universe_cache
+    if _universe_cache is not None:
+        return _universe_cache
+    path = os.path.join(BASE_DIR, "tradable_universe.json")
+    symbols = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for item in data:
+            if isinstance(item, str):
+                symbols.append(item.strip().upper())
+            elif isinstance(item, dict):
+                sym = item.get("symbol") or item.get("trading_symbol") or item.get("ticker")
+                if sym:
+                    symbols.append(str(sym).strip().upper())
+    except (OSError, json.JSONDecodeError):
+        symbols = []
+    _universe_cache = sorted({s.split("-")[0].replace(".NS", "") for s in symbols if s})
+    return _universe_cache
+
+
+async def load_recent_signals(r, limit=100):
+    try:
+        keys = await r.zrevrange("signal_log_index", 0, limit - 1)
+    except Exception:
+        return []
+    if not keys:
+        return []
+    signals = []
+    for key in keys:
+        raw = await r.get(key)
+        if not raw:
+            continue
+        try:
+            signals.append(json.loads(raw))
+        except json.JSONDecodeError:
+            continue
+    return signals
+
+
+def compute_signal_stats(signals):
+    stats = {}
+    for horizon in ("1d", "3d", "7d"):
+        returns = []
+        for s in signals:
+            if s.get("trading_signal") != "BUY":
                 continue
-
-            _, raw_data = queue_item
-            payload = json.loads(raw_data)
-            symbol = payload.get("symbol")
-            headlines = payload.get("headlines", [])
-            
-            log_msg("sentiment", f"Evaluating {symbol} ({len(headlines)} headlines) on GPU...")
-            
-            combined_news = "\n".join(f"- {h}" for h in headlines)
-            prompt = (
-                "Analyze the following stock headlines. Classify overall sentiment as exactly one word: BULLISH, BEARISH, or NEUTRAL. "
-                "Format your exact response like this:\n"
-                "SENTIMENT: [BULLISH/BEARISH/NEUTRAL]\n"
-                "REASON: [Short 10-word explanation]\n\n"
-                f"Stock: {symbol}\nHeadlines:\n{combined_news}"
-            )
-            
-            try:
-                # Direct HTTP call to local Ollama instance running on port 11434
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(
-                        "http://localhost:11434/api/generate",
-                        json={
-                            "model": "llama3:latest",
-                            "prompt": prompt,
-                            "stream": False,
-                            "options": {"temperature": 0.0}
-                        },
-                        timeout=aiohttp.ClientTimeout(total=30)
-                    ) as resp:
-                        if resp.status != 200:
-                            log_msg("sentiment", f"Ollama HTTP error {resp.status} for {symbol}")
-                            continue
-                        
-                        res_json = await resp.json()
-                        content = res_json.get("response", "").strip()
-                
-                sentiment = "NEUTRAL"
-                reason = "Evaluated via Llama-3."
-                for line in content.split('\n'):
-                    if "BULLISH" in line.upper(): sentiment = "BULLISH"
-                    elif "BEARISH" in line.upper(): sentiment = "BEARISH"
-                    elif "NEUTRAL" in line.upper(): sentiment = "NEUTRAL"
-                    if "REASON:" in line.upper():
-                        reason = line.split(":", 1)[-1].strip()
-                        
-                # Store processed output in Redis hash for the UI table
-                await r.hset(f"news:{symbol}", mapping={
-                    "headline": headlines[0] if headlines else "N/A",
-                    "sentiment": sentiment,
-                    "reason": reason,
-                    "timestamp": time.time()
-                })
-                log_msg("sentiment", f"[{sentiment}] {symbol} -> {reason}")
-                
-            except Exception as llm_err:
-                log_msg("sentiment", f"Evaluation error for {symbol}: {str(llm_err)}")
-                
-    except Exception as e:
-        log_msg("sentiment", f"Worker loop error: {str(e)}")
-    finally:
-        await r.aclose()
-        log_msg("sentiment", "Sentiment worker stopped cleanly.")
-
-scraper_task = None
-sentiment_task = None
-
-# ---------------------------------------------------------
-# FASTAPI DASHBOARD INTERFACE
-# ---------------------------------------------------------
-@app.get("/", response_class=HTMLResponse)
-async def dashboard(request: Request):
-    return """
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Quant Command & Control Desk</title>
-        <script src="https://cdn.tailwindcss.com"></script>
-    </head>
-    <body class="bg-gray-950 text-gray-100 font-sans p-6">
-        <div class="max-w-7xl mx-auto">
-            <header class="flex justify-between items-center mb-8 border-b border-gray-800 pb-4">
-                <div>
-                    <h1 class="text-3xl font-bold tracking-tight text-emerald-400">⚡ Quant Command & Control Desk</h1>
-                    <p class="text-sm text-gray-400 mt-1">Unified Asynchronous Pipeline Telemetry & Local GPU Worker Management</p>
-                </div>
-                <div class="bg-gray-900 px-4 py-2 rounded-lg border border-gray-800 text-sm">
-                    <span class="text-gray-400">Queue Backlog:</span> 
-                    <span id="queue-len" class="font-bold text-amber-400 ml-1">0</span>
-                </div>
-            </header>
-
-            <!-- TWO COLUMN CONTROLS & LOGS -->
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
-                
-                <!-- NEWS SCRAPER WORKER -->
-                <div class="bg-gray-900 rounded-xl p-5 border border-gray-800 shadow-lg flex flex-col justify-between">
-                    <div>
-                        <div class="flex justify-between items-center mb-3">
-                            <h2 class="text-lg font-semibold text-blue-400">📰 News Scraper Worker</h2>
-                            <span id="scraper-badge" class="px-2.5 py-1 text-xs font-bold rounded bg-rose-500/20 text-rose-400 border border-rose-500/30">STOPPED</span>
-                        </div>
-                        <p class="text-xs text-gray-400 mb-3">Async market news ingestion loop pushing data to Redis.</p>
-                        <div id="scraper-logs" class="bg-black/90 rounded border border-gray-800 p-3 h-48 overflow-y-auto font-mono text-xs text-emerald-300 mb-4 whitespace-pre-wrap"></div>
-                    </div>
-                    <button onclick="toggleWorker('scraper')" id="scraper-btn" class="w-full py-2 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded transition">Turn ON Scraper</button>
-                </div>
-
-                <!-- SENTIMENT AGENT WORKER -->
-                <div class="bg-gray-900 rounded-xl p-5 border border-gray-800 shadow-lg flex flex-col justify-between">
-                    <div>
-                        <div class="flex justify-between items-center mb-3">
-                            <h2 class="text-lg font-semibold text-purple-400">🤖 Sentiment Agent Worker</h2>
-                            <span id="sentiment-badge" class="px-2.5 py-1 text-xs font-bold rounded bg-rose-500/20 text-rose-400 border border-rose-500/30">STOPPED</span>
-                        </div>
-                        <p class="text-xs text-gray-400 mb-3">Local Llama-3 GPU evaluation pipeline via Ollama (Port 11434).</p>
-                        <div id="sentiment-logs" class="bg-black/90 rounded border border-gray-800 p-3 h-48 overflow-y-auto font-mono text-xs text-purple-300 mb-4 whitespace-pre-wrap"></div>
-                    </div>
-                    <button onclick="toggleWorker('sentiment')" id="sentiment-btn" class="w-full py-2 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded transition">Turn ON Sentiment Agent</button>
-                </div>
-
-            </div>
-
-            <!-- TELEMETRY TABLE -->
-            <div class="bg-gray-900 rounded-xl shadow-xl overflow-hidden border border-gray-800">
-                <div class="px-6 py-4 border-b border-gray-800 flex justify-between items-center">
-                    <h2 class="text-lg font-semibold text-gray-200">Evaluated Universe Telemetry</h2>
-                    <span class="text-xs text-gray-500">Auto-updates seamlessly without page reloads</span>
-                </div>
-                <div class="overflow-x-auto">
-                    <table class="w-full text-left border-collapse">
-                        <thead>
-                            <tr class="bg-gray-950/50 text-gray-400 text-xs uppercase tracking-wider border-b border-gray-800">
-                                <th class="px-6 py-3">Symbol</th>
-                                <th class="px-6 py-3">Sentiment</th>
-                                <th class="px-6 py-3">Primary Headline</th>
-                                <th class="px-6 py-3">LLM Rationale</th>
-                            </tr>
-                        </thead>
-                        <tbody id="telemetry-body" class="divide-y divide-gray-800 text-sm">
-                            <tr><td colspan="4" class="px-6 py-8 text-center text-gray-500">Loading telemetry state...</td></tr>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-
-        <script>
-            async function toggleWorker(name) {
-                let res = await fetch('/toggle/' + name, { method: 'POST' });
-                let data = await res.json();
-                updateUI(data);
+            val = s.get("outcomes", {}).get(horizon)
+            if isinstance(val, (int, float)):
+                returns.append(val)
+        if returns:
+            wins = sum(1 for v in returns if v > 0)
+            stats[horizon] = {
+                "count": len(returns),
+                "win_rate": round(wins / len(returns) * 100, 1),
+                "avg_return": round(sum(returns) / len(returns), 2),
             }
+        else:
+            stats[horizon] = {"count": 0, "win_rate": None, "avg_return": None}
+    return stats
 
-            async function pollState() {
-                try {
-                    let res = await fetch('/state');
-                    let data = await res.json();
-                    updateUI(data);
-                } catch(e) {}
-            }
 
-            function updateUI(data) {
-                let sBadge = document.getElementById('scraper-badge');
-                let sBtn = document.getElementById('scraper-btn');
-                let sLogs = document.getElementById('scraper-logs');
-                sLogs.innerText = data.scraper_logs.join("\\n");
-                sLogs.scrollTop = sLogs.scrollHeight;
+# --------------------------------------------------------------------------
+# API ROUTES
+# --------------------------------------------------------------------------
+@app.post("/toggle/{worker_id}")
+async def toggle_worker(worker_id: str):
+    if worker_id not in WORKERS:
+        return JSONResponse({"error": "unknown worker"}, status_code=404)
+    if worker_states[worker_id]:
+        _stop_worker(worker_id)
+    else:
+        await _start_worker(worker_id)
+    return {"worker": worker_id, "running": worker_states[worker_id]}
 
-                if (data.scraper_active) {
-                    sBadge.className = "px-2.5 py-1 text-xs font-bold rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 animate-pulse";
-                    sBadge.innerText = "ACTIVE";
-                    sBtn.className = "w-full py-2 px-4 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded transition";
-                    sBtn.innerText = "Turn OFF Scraper";
-                } else {
-                    sBadge.className = "px-2.5 py-1 text-xs font-bold rounded bg-rose-500/20 text-rose-400 border border-rose-500/30";
-                    sBadge.innerText = "STOPPED";
-                    sBtn.className = "w-full py-2 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded transition";
-                    sBtn.innerText = "Turn ON Scraper";
-                }
-
-                let tBadge = document.getElementById('sentiment-badge');
-                let tBtn = document.getElementById('sentiment-btn');
-                let tLogs = document.getElementById('sentiment-logs');
-                tLogs.innerText = data.sentiment_logs.join("\\n");
-                tLogs.scrollTop = tLogs.scrollHeight;
-
-                if (data.sentiment_active) {
-                    tBadge.className = "px-2.5 py-1 text-xs font-bold rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 animate-pulse";
-                    tBadge.innerText = "ACTIVE";
-                    tBtn.className = "w-full py-2 px-4 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded transition";
-                    tBtn.innerText = "Turn OFF Sentiment Agent";
-                } else {
-                    tBadge.className = "px-2.5 py-1 text-xs font-bold rounded bg-rose-500/20 text-rose-400 border border-rose-500/30";
-                    tBadge.innerText = "STOPPED";
-                    tBtn.className = "w-full py-2 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded transition";
-                    tBtn.innerText = "Turn ON Sentiment Agent";
-                }
-
-                document.getElementById('queue-len').innerText = data.queue_len;
-
-                let tbody = document.getElementById('telemetry-body');
-                if (data.stocks.length === 0) {
-                    tbody.innerHTML = `<tr><td colspan="4" class="px-6 py-8 text-center text-gray-500">No evaluated records found in Redis.</td></tr>`;
-                } else {
-                    let html = '';
-                    data.stocks.forEach(st => {
-                        let badgeClass = "bg-gray-800 text-gray-400";
-                        if (st.sentiment === "BULLISH") badgeClass = "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30";
-                        if (st.sentiment === "BEARISH") badgeClass = "bg-rose-500/20 text-rose-400 border border-rose-500/30";
-                        
-                        html += `<tr class="hover:bg-gray-850 transition-colors">
-                            <td class="px-6 py-4 font-bold text-white">${st.symbol}</td>
-                            <td class="px-6 py-4"><span class='px-2.5 py-1 text-xs font-bold rounded ${badgeClass}'>${st.sentiment}</span></td>
-                            <td class="px-6 py-4 text-gray-300 max-w-md truncate">${st.headline}</td>
-                            <td class="px-6 py-4 text-gray-400 text-xs">${st.reason}</td>
-                        </tr>`;
-                    });
-                    tbody.innerHTML = html;
-                }
-            }
-
-            setInterval(pollState, 2000);
-            pollState();
-        </script>
-    </body>
-    </html>
-    """
 
 @app.get("/state")
 async def get_state():
-    r = aioredis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, decode_responses=True)
+    r = await get_redis()
+    hotlist = []
+    redis_ok = True
     try:
-        queue_len = await r.llen("raw_news_queue")
-        keys = await r.keys("news:*")
-        stocks = []
-        for k in keys:
-            data = await r.hgetall(k)
-            stocks.append({
-                "symbol": k.split(":")[-1],
-                "headline": data.get("headline", "N/A"),
-                "sentiment": data.get("sentiment", "NEUTRAL"),
-                "reason": data.get("reason", "N/A"),
-                "timestamp": float(data.get("timestamp", 0))
-            })
-        stocks = sorted(stocks, key=lambda x: x["timestamp"], reverse=True)[:30]
+        await r.ping()
+        raw = await r.get("quant:hotlist")
+        if raw:
+            hotlist = json.loads(raw)
     except Exception:
-        queue_len = 0
-        stocks = []
-    finally:
-        await r.aclose()
+        redis_ok = False
 
-    return JSONResponse({
-        "scraper_active": worker_states["scraper"],
-        "sentiment_active": worker_states["sentiment"],
-        "scraper_logs": scraper_logs,
-        "sentiment_logs": sentiment_logs,
-        "queue_len": queue_len,
-        "stocks": stocks
-    })
+    return {
+        "redis_connected": redis_ok,
+        "workers": {
+            wid: {
+                "label": cfg["label"],
+                "running": worker_states[wid],
+                "logs": worker_logs[wid][-100:],
+            }
+            for wid, cfg in WORKERS.items()
+        },
+        "hotlist": hotlist,
+    }
 
-@app.post("/toggle/{name}")
-async def toggle_worker(name: str):
-    global scraper_task, sentiment_task
-    if name == "scraper":
-        if worker_states["scraper"]:
-            worker_states["scraper"] = False
-            if scraper_task: scraper_task.cancel()
-        else:
-            worker_states["scraper"] = True
-            scraper_task = asyncio.create_task(scraper_worker_loop())
-    elif name == "sentiment":
-        if worker_states["sentiment"]:
-            worker_states["sentiment"] = False
-            if sentiment_task: sentiment_task.cancel()
-        else:
-            worker_states["sentiment"] = True
-            sentiment_task = asyncio.create_task(sentiment_worker_loop())
+
+@app.get("/api/wallet")
+async def get_wallet():
+    """Returns paper wallet balance, invested capital, and recent ledger entries."""
+    r = await get_redis()
+    wallet = await r.hgetall("portfolio:wallet")
+    if not wallet:
+        await r.hset("portfolio:wallet", mapping={"initial_capital": 100000.0, "available_cash": 100000.0})
+        wallet = {"initial_capital": "100000.0", "available_cash": "100000.0"}
+    
+    available = float(wallet.get("available_cash", 100000.0))
+    invested = 0.0
+    active_symbols = await r.smembers("risk:active_positions")
+    for sym in active_symbols:
+        pos = await r.hgetall(f"portfolio:position:{sym}")
+        if pos:
+            invested += float(pos.get("quantity", 0)) * float(pos.get("entry_price", 0))
+    
+    ledger_raw = await r.lrange("portfolio:ledger", 0, 19)  # Last 20 trade receipts
+    ledger = [json.loads(l) for l in ledger_raw]
+    
+    return {
+        "available": available,
+        "invested": invested,
+        "total_equity": available + invested,
+        "ledger": ledger
+    }
+
+
+@app.get("/api/holdings")
+async def get_holdings():
+    """Returns active portfolio open positions monitored by Terminal 6."""
+    r = await get_redis()
+    holdings = []
+    try:
+        active_symbols = await r.smembers("risk:active_positions")
+        for sym in active_symbols:
+            pos = await r.hgetall(f"portfolio:position:{sym}")
+            if not pos:
+                continue
             
-    return await get_state()
+            quant_data = await r.hgetall(f"quant:{sym}") or {}
+            curr_price = float(quant_data.get("close", pos.get("entry_price", 0.0)))
+            entry_price = float(pos.get("entry_price", 0.0))
+
+            pnl_pct = 0.0
+            if entry_price > 0:
+                pnl_pct = round(((curr_price - entry_price) / entry_price) * 100.0, 2)
+
+            holdings.append({
+                "symbol": sym,
+                "quantity": int(pos.get("quantity", 0)),
+                "entry_price": entry_price,
+                "current_price": curr_price,
+                "stop_loss": float(pos.get("stop_loss", 0.0)),
+                "take_profit": float(pos.get("take_profit", 0.0)),
+                "pnl_pct": pnl_pct,
+                "opened_at": float(pos.get("opened_at", 0.0))
+            })
+    except Exception as e:
+        return {"error": str(e), "holdings": []}
+
+    return {"holdings": holdings}
+
+
+@app.get("/api/search")
+async def search_symbols(q: str = ""):
+    q = q.strip().upper()
+    if not q:
+        return {"results": []}
+    universe = load_universe()
+    starts = [s for s in universe if s.startswith(q)]
+    contains = [s for s in universe if q in s and s not in starts]
+    return {"results": (starts + contains)[:15]}
+
+
+@app.get("/api/stock/{symbol}")
+async def stock_detail(symbol: str):
+    clean = symbol.strip().upper().split("-")[0]
+    key_symbol = f"{clean}-EQ"
+    r = await get_redis()
+
+    quant, news, sentiment = None, [], None
+    try:
+        quant = await r.hgetall(f"quant:{key_symbol}") or None
+    except Exception:
+        pass
+    try:
+        news_raw = await r.get(f"news:{key_symbol}")
+        if news_raw:
+            news = json.loads(news_raw)
+    except Exception:
+        pass
+    try:
+        sentiment_raw = await r.get(f"sentiment:{key_symbol}")
+        if sentiment_raw:
+            sentiment = json.loads(sentiment_raw)
+    except Exception:
+        pass
+
+    return {"symbol": key_symbol, "quant": quant, "news": news, "sentiment": sentiment}
+
+
+@app.get("/api/signals")
+async def api_signals(limit: int = 100):
+    r = await get_redis()
+    signals = await load_recent_signals(r, limit=limit)
+    stats = compute_signal_stats(signals)
+    return {"signals": signals, "stats": stats}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard():
+    return HTMLResponse(DASHBOARD_HTML)
+
+
+# --------------------------------------------------------------------------
+# FRONTEND
+# --------------------------------------------------------------------------
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Quant Command &amp; Control Desk</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = {
+    theme: { extend: { colors: {
+      base: '#0a0e17', surface: '#151b28', surface2: '#1c2333', border: '#232b3d',
+      buy: '#00c853', sell: '#ff3d00', accent: '#3b82f6'
+    } } }
+  }
+</script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<script src="https://unpkg.com/@phosphor-icons/web"></script>
+<style>
+  body { font-family: 'Inter', sans-serif; background: #0a0e17; color: #e5e7eb; }
+  .mono { font-family: 'JetBrains Mono', monospace; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: #0a0e17; }
+  ::-webkit-scrollbar-thumb { background: #232b3d; border-radius: 4px; }
+  .log-box { background: #0a0e17; }
+  .pulse-dot { animation: pulseDot 1.6s ease-in-out infinite; }
+  @keyframes pulseDot { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+  .fade-in { animation: fadeIn .2s ease-out; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px);} to { opacity: 1; transform: translateY(0);} }
+</style>
+</head>
+<body class="antialiased">
+
+<header class="h-16 shrink-0 bg-surface border-b border-border flex items-center gap-4 px-5 sticky top-0 z-30">
+  <div class="flex items-center gap-2.5">
+    <div class="w-8 h-8 rounded-lg bg-accent/10 border border-accent/30 flex items-center justify-center">
+      <i class="ph-fill ph-terminal-window text-accent text-base"></i>
+    </div>
+    <span class="font-bold text-white tracking-tight">Quant Command &amp; Control Desk</span>
+  </div>
+
+  <div class="relative flex-1 max-w-md ml-4">
+    <i class="ph ph-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-gray-500"></i>
+    <input id="search-input" type="text" autocomplete="off" placeholder="Search any of the tradable universe..."
+           class="w-full bg-surface2 border border-border rounded-xl pl-9 pr-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-accent transition-colors">
+    <div id="search-dropdown" class="hidden absolute top-full mt-2 left-0 right-0 bg-surface2 border border-border rounded-xl shadow-2xl shadow-black/50 overflow-hidden max-h-72 overflow-y-auto z-40"></div>
+  </div>
+
+  <div class="flex-1"></div>
+  <div id="redis-status" class="flex items-center gap-2 bg-surface2 border border-border rounded-full px-3 py-1.5 text-xs text-gray-400">
+    <span id="redis-dot" class="w-2 h-2 rounded-full bg-gray-600"></span>
+    <span id="redis-text">Checking Redis…</span>
+  </div>
+</header>
+
+<main class="max-w-6xl mx-auto px-5 py-6 space-y-6">
+
+  <!-- PAPER WALLET & LEDGER -->
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <div class="bg-surface border border-border rounded-2xl p-5 flex flex-col justify-between">
+      <div>
+        <span class="text-xs font-semibold uppercase tracking-wider text-gray-500">Paper Wallet (Total Equity)</span>
+        <div id="wallet-equity" class="text-3xl font-extrabold text-white mono mt-1">₹0.00</div>
+      </div>
+      <div class="grid grid-cols-2 gap-3 border-t border-border pt-3 mt-4 text-xs">
+        <div>
+          <span class="text-gray-500 block">Available Cash</span>
+          <span id="wallet-cash" class="font-bold text-buy mono text-sm">₹0.00</span>
+        </div>
+        <div>
+          <span class="text-gray-500 block">Invested</span>
+          <span id="wallet-invested" class="font-bold text-accent mono text-sm">₹0.00</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="lg:col-span-2 bg-surface border border-border rounded-2xl p-4 flex flex-col h-44">
+      <span class="text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">Trade Ledger (Latest Transactions)</span>
+      <div class="flex-1 overflow-y-auto bg-base border border-border rounded-lg p-2">
+        <table class="w-full text-xs text-left mono">
+          <tbody id="ledger-body">
+            <tr><td class="text-gray-600 py-4 text-center">No transactions recorded yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- WORKER CONTROL CARDS -->
+  <div id="worker-cards" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
+
+  <!-- ACTIVE HOLDINGS (T6) -->
+  <div class="bg-surface border border-border rounded-2xl p-4">
+    <div class="flex items-center justify-between mb-3">
+      <span class="text-xs font-semibold uppercase tracking-wider text-gray-500">Active Portfolio Holdings (Terminal 6)</span>
+      <button onclick="loadHoldings()" class="text-xs text-gray-500 hover:text-white flex items-center gap-1">
+        <i class="ph ph-arrow-clockwise"></i> Refresh
+      </button>
+    </div>
+    <div id="holdings-empty" class="text-sm text-gray-600 py-6 text-center">
+      No open positions currently active.
+    </div>
+    <div id="holdings-table-wrap" class="hidden overflow-x-auto">
+      <table class="w-full text-sm">
+        <thead>
+          <tr class="text-left text-xs uppercase tracking-wider text-gray-500 border-b border-border">
+            <th class="py-2 pr-4">Symbol</th>
+            <th class="py-2 pr-4">Qty</th>
+            <th class="py-2 pr-4">Entry ₹</th>
+            <th class="py-2 pr-4">Current ₹</th>
+            <th class="py-2 pr-4">Live PnL %</th>
+            <th class="py-2 pr-4">Stop Loss ₹</th>
+            <th class="py-2 pr-4">Take Profit ₹</th>
+          </tr>
+        </thead>
+        <tbody id="holdings-body" class="mono"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- HOTLIST (T1) -->
+  <div class="bg-surface border border-border rounded-2xl p-4">
+    <div class="flex items-center justify-between mb-3">
+      <span class="text-xs font-semibold uppercase tracking-wider text-gray-500">Top 50 Hotlist (Terminal 1)</span>
+      <span id="hotlist-count" class="text-xs text-gray-600 mono"></span>
+    </div>
+    <div id="hotlist-empty" class="text-sm text-gray-600 py-6 text-center">
+      No hotlist yet - start the Quant Agent and wait for its first full market sweep to finish.
+    </div>
+    <div id="hotlist-table-wrap" class="hidden overflow-x-auto">
+      <table class="w-full text-sm">
+        <thead>
+          <tr class="text-left text-xs uppercase tracking-wider text-gray-500 border-b border-border">
+            <th class="py-2 pr-4">Rank</th><th class="py-2 pr-4">Symbol</th><th class="py-2 pr-4">Price</th>
+            <th class="py-2 pr-4">Vol Spike</th><th class="py-2 pr-4">RSI</th><th class="py-2 pr-4">SMA20</th>
+          </tr>
+        </thead>
+        <tbody id="hotlist-body" class="mono"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- SIGNAL TRACK RECORD (T3 x T5) -->
+  <div class="bg-surface border border-border rounded-2xl p-4">
+    <div class="flex items-center justify-between mb-3">
+      <span class="text-xs font-semibold uppercase tracking-wider text-gray-500">Signal Track Record (Terminal 3 x Terminal 5)</span>
+      <button onclick="loadSignals()" class="text-xs text-gray-500 hover:text-white flex items-center gap-1">
+        <i class="ph ph-arrow-clockwise"></i> Refresh
+      </button>
+    </div>
+
+    <div id="signal-stats" class="grid grid-cols-3 gap-3 mb-4"></div>
+
+    <div id="signals-empty" class="text-sm text-gray-600 py-6 text-center">
+      No signals logged yet - start Terminal 3 (Sentiment Agent) to begin building a track record.
+    </div>
+    <div id="signals-table-wrap" class="hidden overflow-x-auto">
+      <table class="w-full text-sm">
+        <thead>
+          <tr class="text-left text-xs uppercase tracking-wider text-gray-500 border-b border-border">
+            <th class="py-2 pr-4">When</th><th class="py-2 pr-4">Symbol</th><th class="py-2 pr-4">Signal</th>
+            <th class="py-2 pr-4">Entry ₹</th><th class="py-2 pr-4">1D</th><th class="py-2 pr-4">3D</th><th class="py-2 pr-4">7D</th>
+          </tr>
+        </thead>
+        <tbody id="signals-body" class="mono"></tbody>
+      </table>
+    </div>
+  </div>
+
+</main>
+
+<!-- STOCK DETAIL MODAL -->
+<div id="detail-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center px-4 bg-black/60 backdrop-blur-sm">
+  <div class="bg-surface border border-border rounded-2xl w-full max-w-lg p-6 fade-in max-h-[85vh] overflow-y-auto">
+    <div class="flex items-center justify-between mb-4">
+      <h3 id="detail-symbol" class="font-bold text-white text-lg mono">—</h3>
+      <button onclick="closeDetail()" class="text-gray-500 hover:text-white"><i class="ph-bold ph-x text-lg"></i></button>
+    </div>
+    <div id="detail-body" class="space-y-4"></div>
+  </div>
+</div>
+
+<script>
+const WORKER_IDS = ['quant', 'news', 'sentiment', 'risk', 'evaluator', 'execution'];
+
+function workerCardHtml(wid) {
+  return `
+    <div class="bg-surface border border-border rounded-2xl p-4" id="card-${wid}">
+      <div class="flex items-center justify-between mb-3">
+        <div class="flex items-center gap-2 min-w-0">
+          <span id="dot-${wid}" class="w-2 h-2 rounded-full bg-gray-600 shrink-0"></span>
+          <span id="label-${wid}" class="font-semibold text-white text-xs truncate">—</span>
+        </div>
+        <button id="btn-${wid}" onclick="toggleWorker('${wid}')"
+                class="text-xs font-semibold px-3 py-1 rounded-lg transition bg-buy text-black shrink-0">Start</button>
+      </div>
+      <div id="log-${wid}" class="log-box border border-border rounded-lg p-3 h-40 overflow-y-auto text-xs mono text-gray-400 space-y-0.5"></div>
+    </div>`;
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const container = document.getElementById('worker-cards');
+  WORKER_IDS.forEach(wid => { container.innerHTML += workerCardHtml(wid); });
+  pollState();
+  loadWallet();
+  loadHoldings();
+  loadSignals();
+  setInterval(pollState, 2000);
+  setInterval(loadWallet, 4000);
+  setInterval(loadHoldings, 5000);
+  setInterval(loadSignals, 15000);
+
+  const input = document.getElementById('search-input');
+  let searchTimer = null;
+  input.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    const q = input.value.trim();
+    const dropdown = document.getElementById('search-dropdown');
+    if (!q) { dropdown.classList.add('hidden'); return; }
+    searchTimer = setTimeout(() => runSearch(q), 200);
+  });
+  document.addEventListener('click', (e) => {
+    const dropdown = document.getElementById('search-dropdown');
+    if (!dropdown.contains(e.target) && e.target !== input) dropdown.classList.add('hidden');
+  });
+});
+
+async function toggleWorker(wid) {
+  await fetch(`/toggle/${wid}`, { method: 'POST' });
+  pollState();
+}
+
+async function pollState() {
+  try {
+    const res = await fetch('/state');
+    const data = await res.json();
+    renderRedisStatus(data.redis_connected);
+    renderWorkers(data.workers);
+    renderHotlist(data.hotlist);
+  } catch (e) {
+    renderRedisStatus(false);
+  }
+}
+
+function renderRedisStatus(ok) {
+  const dot = document.getElementById('redis-dot');
+  const text = document.getElementById('redis-text');
+  if (ok) { dot.className = 'w-2 h-2 rounded-full bg-buy pulse-dot'; text.textContent = 'Redis connected'; }
+  else { dot.className = 'w-2 h-2 rounded-full bg-sell'; text.textContent = 'Redis unreachable'; }
+}
+
+function renderWorkers(workers) {
+  for (const wid of WORKER_IDS) {
+    const w = workers[wid];
+    if (!w) continue;
+    document.getElementById(`label-${wid}`).textContent = w.label;
+
+    const dot = document.getElementById(`dot-${wid}`);
+    const btn = document.getElementById(`btn-${wid}`);
+    if (w.running) {
+      dot.className = 'w-2 h-2 rounded-full bg-buy pulse-dot';
+      btn.textContent = 'Stop';
+      btn.className = 'text-xs font-semibold px-3 py-1 rounded-lg transition bg-sell text-white shrink-0';
+    } else {
+      dot.className = 'w-2 h-2 rounded-full bg-gray-600';
+      btn.textContent = 'Start';
+      btn.className = 'text-xs font-semibold px-3 py-1 rounded-lg transition bg-buy text-black shrink-0';
+    }
+
+    const logBox = document.getElementById(`log-${wid}`);
+    const wasAtBottom = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 10;
+    logBox.innerHTML = w.logs.map(l => `<div>${escapeHtml(l)}</div>`).join('') || '<div class="text-gray-700">No logs yet.</div>';
+    if (wasAtBottom) logBox.scrollTop = logBox.scrollHeight;
+  }
+}
+
+async function loadWallet() {
+  try {
+    const res = await fetch('/api/wallet');
+    const data = await res.json();
+    document.getElementById('wallet-equity').textContent = '₹' + data.total_equity.toLocaleString('en-IN', {minimumFractionDigits: 2});
+    document.getElementById('wallet-cash').textContent = '₹' + data.available.toLocaleString('en-IN', {minimumFractionDigits: 2});
+    document.getElementById('wallet-invested').textContent = '₹' + data.invested.toLocaleString('en-IN', {minimumFractionDigits: 2});
+
+    const lBody = document.getElementById('ledger-body');
+    if (data.ledger && data.ledger.length > 0) {
+      lBody.innerHTML = data.ledger.map(l => {
+        const d = new Date(l.timestamp * 1000);
+        const timeStr = d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+        const typeCls = l.type === 'BUY' ? 'text-accent' : 'text-buy';
+        const amtCls = l.amount > 0 ? 'text-buy' : 'text-gray-400';
+        return `
+          <tr class="border-b border-border/50 hover:bg-surface2">
+            <td class="py-1 text-gray-500">${timeStr}</td>
+            <td class="py-1 font-bold ${typeCls}">${l.type}</td>
+            <td class="py-1 text-white">${escapeHtml(l.symbol.replace('-EQ', ''))}</td>
+            <td class="py-1 text-gray-400">x${l.qty} @ ₹${Number(l.price).toFixed(2)}</td>
+            <td class="py-1 ${amtCls}">${l.amount > 0 ? '+' : ''}₹${Math.abs(l.amount).toFixed(2)}</td>
+            <td class="py-1 text-gray-500">${l.reason || ''}</td>
+          </tr>`;
+      }).join('');
+    }
+  } catch (e) { /* ignore network error */ }
+}
+
+async function loadHoldings() {
+  try {
+    const res = await fetch('/api/holdings');
+    const data = await res.json();
+    renderHoldings(data.holdings);
+  } catch (e) { /* ignore network error */ }
+}
+
+function renderHoldings(holdings) {
+  const empty = document.getElementById('holdings-empty');
+  const wrap = document.getElementById('holdings-table-wrap');
+  const body = document.getElementById('holdings-body');
+
+  if (!holdings || holdings.length === 0) {
+    empty.classList.remove('hidden'); wrap.classList.add('hidden'); return;
+  }
+  empty.classList.add('hidden'); wrap.classList.remove('hidden');
+
+  body.innerHTML = holdings.map(h => {
+    const pnlCls = h.pnl_pct >= 0 ? 'text-buy' : 'text-sell';
+    return `
+    <tr class="border-b border-border hover:bg-surface2 cursor-pointer" onclick="showDetail('${h.symbol}')">
+      <td class="py-2 pr-4 text-white font-semibold">${escapeHtml(h.symbol.replace('-EQ', ''))}</td>
+      <td class="py-2 pr-4 text-gray-300">${h.quantity}</td>
+      <td class="py-2 pr-4">₹${Number(h.entry_price).toFixed(2)}</td>
+      <td class="py-2 pr-4">₹${Number(h.current_price).toFixed(2)}</td>
+      <td class="py-2 pr-4 font-bold ${pnlCls}">${h.pnl_pct >= 0 ? '+' : ''}${Number(h.pnl_pct).toFixed(2)}%</td>
+      <td class="py-2 pr-4 text-sell">₹${Number(h.stop_loss).toFixed(2)}</td>
+      <td class="py-2 pr-4 text-buy">₹${Number(h.take_profit).toFixed(2)}</td>
+    </tr>`;
+  }).join('');
+}
+
+function renderHotlist(hotlist) {
+  const empty = document.getElementById('hotlist-empty');
+  const wrap = document.getElementById('hotlist-table-wrap');
+  const body = document.getElementById('hotlist-body');
+  const count = document.getElementById('hotlist-count');
+
+  if (!hotlist || hotlist.length === 0) {
+    empty.classList.remove('hidden'); wrap.classList.add('hidden'); count.textContent = ''; return;
+  }
+  empty.classList.add('hidden'); wrap.classList.remove('hidden');
+  count.textContent = `${hotlist.length} stocks`;
+
+  body.innerHTML = hotlist.map((s, i) => `
+    <tr class="border-b border-border hover:bg-surface2 cursor-pointer" onclick="showDetail('${s.symbol}')">
+      <td class="py-2 pr-4 text-gray-500">${i + 1}</td>
+      <td class="py-2 pr-4 text-white font-semibold">${escapeHtml(s.symbol.replace('-EQ', ''))}</td>
+      <td class="py-2 pr-4">₹${Number(s.price).toFixed(2)}</td>
+      <td class="py-2 pr-4 ${s.vol_delta >= 0 ? 'text-buy' : 'text-sell'}">${s.vol_delta >= 0 ? '+' : ''}${Number(s.vol_delta).toFixed(1)}%</td>
+      <td class="py-2 pr-4">${Number(s.rsi).toFixed(1)}</td>
+      <td class="py-2 pr-4">₹${Number(s.sma20).toFixed(2)}</td>
+    </tr>`).join('');
+}
+
+async function loadSignals() {
+  try {
+    const res = await fetch('/api/signals?limit=100');
+    const data = await res.json();
+    renderSignalStats(data.stats);
+    renderSignals(data.signals);
+  } catch (e) { /* leave last-known state on screen */ }
+}
+
+function renderSignalStats(stats) {
+  const el = document.getElementById('signal-stats');
+  const horizons = [['1d', '1-Day'], ['3d', '3-Day'], ['7d', '7-Day']];
+  el.innerHTML = horizons.map(([key, label]) => {
+    const s = stats[key];
+    if (!s || s.count === 0) {
+      return `<div class="bg-surface2 rounded-xl px-4 py-3">
+        <p class="text-xs text-gray-500">${label} BUY win rate</p>
+        <p class="text-lg font-semibold text-gray-600 mt-1">No data yet</p></div>`;
+    }
+    const good = s.win_rate >= 50;
+    return `<div class="bg-surface2 rounded-xl px-4 py-3">
+      <p class="text-xs text-gray-500">${label} BUY win rate (n=${s.count})</p>
+      <p class="text-lg font-semibold ${good ? 'text-buy' : 'text-sell'} mt-1">${s.win_rate}%</p>
+      <p class="text-xs text-gray-500 mt-0.5">avg return: ${s.avg_return >= 0 ? '+' : ''}${s.avg_return}%</p>
+    </div>`;
+  }).join('');
+}
+
+function outcomeCell(val) {
+  if (val === null || val === undefined) return '<span class="text-gray-700">pending</span>';
+  if (val === 'no_entry_price') return '<span class="text-gray-700">n/a</span>';
+  const cls = val >= 0 ? 'text-buy' : 'text-sell';
+  return `<span class="${cls}">${val >= 0 ? '+' : ''}${val}%</span>`;
+}
+
+function renderSignals(signals) {
+  const empty = document.getElementById('signals-empty');
+  const wrap = document.getElementById('signals-table-wrap');
+  const body = document.getElementById('signals-body');
+
+  if (!signals || signals.length === 0) {
+    empty.classList.remove('hidden'); wrap.classList.add('hidden'); return;
+  }
+  empty.classList.add('hidden'); wrap.classList.remove('hidden');
+
+  const sigColor = { BUY: 'text-buy', AVOID: 'text-sell', HOLD: 'text-gray-400' };
+  body.innerHTML = signals.map(s => {
+    const when = new Date(s.logged_at * 1000);
+    const whenStr = when.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' +
+                    when.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return `
+    <tr class="border-b border-border hover:bg-surface2 cursor-pointer" onclick="showDetail('${s.symbol}')">
+      <td class="py-2 pr-4 text-gray-500">${whenStr}</td>
+      <td class="py-2 pr-4 text-white font-semibold">${escapeHtml(s.symbol.replace('-EQ', ''))}</td>
+      <td class="py-2 pr-4 ${sigColor[s.trading_signal] || ''}">${escapeHtml(s.trading_signal)}</td>
+      <td class="py-2 pr-4">${s.entry_price ? '₹' + Number(s.entry_price).toFixed(2) : '—'}</td>
+      <td class="py-2 pr-4">${outcomeCell(s.outcomes && s.outcomes['1d'])}</td>
+      <td class="py-2 pr-4">${outcomeCell(s.outcomes && s.outcomes['3d'])}</td>
+      <td class="py-2 pr-4">${outcomeCell(s.outcomes && s.outcomes['7d'])}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function runSearch(q) {
+  const res = await fetch('/api/search?q=' + encodeURIComponent(q));
+  const data = await res.json();
+  const dropdown = document.getElementById('search-dropdown');
+  if (!data.results || data.results.length === 0) {
+    dropdown.innerHTML = '<div class="px-4 py-3 text-sm text-gray-500">No matches.</div>';
+    dropdown.classList.remove('hidden'); return;
+  }
+  dropdown.innerHTML = data.results.map(sym => `
+    <div class="px-4 py-2.5 hover:bg-surface text-sm text-gray-200 cursor-pointer border-b border-border last:border-b-0"
+         onclick="showDetail('${sym}'); document.getElementById('search-dropdown').classList.add('hidden'); document.getElementById('search-input').value='';">
+      ${escapeHtml(sym)}
+    </div>`).join('');
+  dropdown.classList.remove('hidden');
+}
+
+async function showDetail(symbol) {
+  const res = await fetch(`/api/stock/${encodeURIComponent(symbol)}`);
+  const data = await res.json();
+  document.getElementById('detail-symbol').textContent = data.symbol;
+  const body = document.getElementById('detail-body');
+  let html = '';
+
+  html += '<div><p class="text-xs uppercase tracking-wider text-gray-500 mb-2">Quant Telemetry (Terminal 1)</p>';
+  if (data.quant) {
+    html += `<div class="grid grid-cols-2 gap-2 text-sm">
+      <div class="bg-surface2 rounded-lg px-3 py-2"><span class="text-gray-500">Price</span><br>₹${Number(data.quant.close).toFixed(2)}</div>
+      <div class="bg-surface2 rounded-lg px-3 py-2"><span class="text-gray-500">SMA20</span><br>₹${Number(data.quant.sma20).toFixed(2)}</div>
+      <div class="bg-surface2 rounded-lg px-3 py-2"><span class="text-gray-500">RSI</span><br>${Number(data.quant.rsi).toFixed(1)}</div>
+      <div class="bg-surface2 rounded-lg px-3 py-2"><span class="text-gray-500">Vol Delta</span><br>${Number(data.quant.volume_delta).toFixed(1)}%</div>
+    </div>`;
+  } else {
+    html += '<p class="text-sm text-gray-600">Not scanned yet.</p>';
+  }
+  html += '</div>';
+
+  html += '<div><p class="text-xs uppercase tracking-wider text-gray-500 mb-2">News (Terminal 2)</p>';
+  if (data.news && data.news.length > 0) {
+    html += '<div class="space-y-2">' + data.news.map(a => `
+      <a href="${a.link || '#'}" target="_blank" rel="noopener" class="block bg-surface2 rounded-lg px-3 py-2 text-sm hover:bg-border transition">
+        <p class="text-gray-200">${escapeHtml(a.title || '')}</p>
+        <p class="text-xs text-gray-600 mt-0.5">${escapeHtml(a.published || '')}</p>
+      </a>`).join('') + '</div>';
+  } else {
+    html += '<p class="text-sm text-gray-600">No news cached for this symbol right now.</p>';
+  }
+  html += '</div>';
+
+  html += '<div><p class="text-xs uppercase tracking-wider text-gray-500 mb-2">Sentiment (Terminal 3)</p>';
+  if (data.sentiment) {
+    const sent = data.sentiment.market_sentiment || 'NEUTRAL';
+    const cls = sent === 'BULLISH' ? 'text-buy' : sent === 'BEARISH' ? 'text-sell' : 'text-gray-400';
+    html += `<div class="bg-surface2 rounded-lg px-3 py-2 text-sm">
+      <p class="${cls} font-semibold">${escapeHtml(sent)} · ${escapeHtml(data.sentiment.trading_signal || '')}</p>
+      <p class="text-gray-500 mt-1">${escapeHtml(data.sentiment.reasoning || '')}</p>
+    </div>`;
+  } else {
+    html += '<p class="text-sm text-gray-600">No sentiment recorded for this symbol right now.</p>';
+  }
+  html += '</div>';
+
+  body.innerHTML = html;
+  document.getElementById('detail-modal').classList.remove('hidden');
+}
+
+function closeDetail() { document.getElementById('detail-modal').classList.add('hidden'); }
+
+function escapeHtml(str) {
+  const d = document.createElement('div');
+  d.textContent = str == null ? '' : String(str);
+  return d.innerHTML;
+}
+</script>
+</body>
+</html>
+"""
 
 if __name__ == "__main__":
-    uvicorn.run("app:app", host="127.0.0.1", port=5000, reload=True)
+    uvicorn.run(app, host="0.0.0.0", port=DASHBOARD_PORT)
