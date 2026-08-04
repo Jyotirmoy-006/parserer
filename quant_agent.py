@@ -1,3 +1,11 @@
+"""
+quant_agent.py - Terminal 1: Full-Market Quant Agent (Top 50 Engine)
+----------------------------------------------------------------------------
+Scans the tradable universe in batches using Yahoo Finance historical data,
+computes SMA20, RSI14, and Volume Delta, ranks the entire market globally,
+and publishes the true Top 50 Hotlist to Redis.
+"""
+
 import asyncio
 import json
 import logging
@@ -80,14 +88,11 @@ def extract_stock_df(data: pd.DataFrame, yf_ticker: str) -> pd.DataFrame:
         return pd.DataFrame()
     
     if not isinstance(data.columns, pd.MultiIndex):
-        # Single ticker case
         return data.dropna(subset=["Close", "Volume"]) if "Close" in data.columns else pd.DataFrame()
     
     try:
-        # If group_by='ticker', ticker is in Level 0
         if yf_ticker in data.columns.levels[0]:
             return data[yf_ticker].dropna(subset=["Close", "Volume"])
-        # Default yf.download format: price type in Level 0, ticker in Level 1
         elif len(data.columns.levels) > 1 and yf_ticker in data.columns.levels[1]:
             return data.xs(yf_ticker, axis=1, level=1).dropna(subset=["Close", "Volume"])
     except Exception:
@@ -139,7 +144,7 @@ def calculate_indicators(symbol: str, df: pd.DataFrame) -> dict:
 
 
 async def fetch_batch_data(batch_symbols: list[str]) -> list[dict]:
-    """Downloads and computes indicators for 150 stocks in a single HTTP payload."""
+    """Downloads and computes indicators for a batch of stocks in a single HTTP payload."""
     yf_map = {clean_yf_symbol(sym): sym for sym in batch_symbols}
     yf_tickers = list(yf_map.keys())
 
@@ -193,7 +198,6 @@ async def main():
         await r.aclose()
         return
 
-    # Divide full 2,200+ universe into batches of 150
     batches = [universe[i:i + BATCH_SIZE] for i in range(0, len(universe), BATCH_SIZE)]
 
     try:
@@ -202,12 +206,11 @@ async def main():
             cycle_start = time.time()
             all_market_data = []
 
-            # 1. FETCH & PROCESS ALL STOCKS IN BATCHES
+            # 1. FETCH ALL BATCHES FIRST & POPULATE REDIS CACHE FOR ALL SCANNED STOCKS
             for idx, batch in enumerate(batches, 1):
                 batch_results = await fetch_batch_data(batch)
                 all_market_data.extend(batch_results)
                 
-                # Store numerical data in Redis for EVERY scanned stock (powers global search bar)
                 pipeline = r.pipeline()
                 for stock in batch_results:
                     pipeline.hset(f"quant:{stock['symbol']}", mapping={
@@ -222,20 +225,20 @@ async def main():
                 await pipeline.execute()
 
                 print(f"  -> Batch [{idx:02d}/{len(batches):02d}] complete. Scanned: {len(all_market_data)}/{len(universe)} stocks")
-                await asyncio.sleep(0.15)  # Slight pause between bulk payloads to keep API happy
+                await asyncio.sleep(0.15)
 
             scan_duration = time.time() - cycle_start
             print(f"\n[T1] ALL {len(all_market_data)}/{len(universe)} stocks evaluated in {scan_duration:.2f}s.")
-            print("[T1] Ranking entire market data to select Top 50 Hotlist...")
+            print("[T1] Ranking entire global market data to select true Top 50 Hotlist...")
 
-            # 2. FILTER OUT STOCKS CURRENTLY ON COOLDOWN BEFORE RANKING
+            # 2. FILTER OUT COOLDOWNS ON THE COMPLETELY ASSEMBLED MARKET DATA
             eligible_candidates = []
             for stock in all_market_data:
                 symbol = stock["symbol"]
                 if not await r.exists(f"cooldown:{symbol}"):
                     eligible_candidates.append(stock)
 
-            # 3. SORT ALL ELIGIBLE STOCKS BY VOLUME DELTA & PICK TOP 50
+            # 3. GLOBAL SORT ACROSS ALL BATCHES
             eligible_candidates.sort(key=lambda x: x["volume_delta"], reverse=True)
             hotlist = eligible_candidates[:HOTLIST_SIZE]
 
@@ -264,7 +267,6 @@ async def main():
                         "sma20": stock["sma20"]
                     })
 
-                # Publish unified Top 50 Hotlist JSON string to Redis
                 pipeline.set("quant:hotlist", json.dumps(hotlist_summary))
                 await pipeline.execute()
 

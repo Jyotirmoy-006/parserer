@@ -1,3 +1,10 @@
+"""
+news_scraper_agent.py - Terminal 2a: News Scraper Agent (Google RSS Engine)
+----------------------------------------------------------------------------
+Listens for the quant hotlist, fetches up to 15 recent headlines per stock 
+using concurrent XML parsing, and stages the data in Redis for Terminal 2b.
+"""
+
 import asyncio
 import json
 import time
@@ -11,7 +18,7 @@ REDIS_HOST = "localhost"
 REDIS_PORT = 6379
 CONCURRENCY_LIMIT = 10     # Max parallel Google News requests
 NEWS_EXPIRY = 86400        # Keep news in Redis for 24 hours
-MAX_ARTICLES_PER_STOCK = 5 # How many headlines to pass to the LLM
+MAX_ARTICLES_PER_STOCK = 15 # Increased to 15 headlines for robust FinBERT batch context
 
 
 def get_google_news_url(symbol: str) -> str:
@@ -41,7 +48,7 @@ async def fetch_news_for_stock(symbol: str, session: aiohttp.ClientSession, sema
                     # Parse the RSS XML tree
                     root = ET.fromstring(xml_data)
                     
-                    # Find all <item> tags (articles) and grab the top N
+                    # Find all <item> tags (articles) and grab the top 15
                     for item in root.findall('.//channel/item')[:MAX_ARTICLES_PER_STOCK]:
                         title = item.findtext('title')
                         pub_date = item.findtext('pubDate')
@@ -63,16 +70,16 @@ async def fetch_news_for_stock(symbol: str, session: aiohttp.ClientSession, sema
 
 async def main():
     print("==================================================")
-    print("TERMINAL 2: NEWS SCRAPER AGENT (GOOGLE RSS ENGINE)")
+    print("TERMINAL 2a: NEWS SCRAPER AGENT (GOOGLE RSS ENGINE)")
     print("==================================================")
     
     r = aioredis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, decode_responses=True)
     
     try:
         await r.ping()
-        print("[T2 System] Connected to Redis successfully. Waiting for Quant Hotlist...")
+        print("[T2a System] Connected to Redis successfully. Waiting for Quant Hotlist...")
     except Exception as e:
-        print(f"[T2 FATAL] Cannot connect to Redis: {e}")
+        print(f"[T2a FATAL] Cannot connect to Redis: {e}")
         return
 
     semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
@@ -95,7 +102,7 @@ async def main():
                     await asyncio.sleep(5)
                     continue
                 
-                print("\n[T2] New Hotlist detected! Commencing news sweep...")
+                print("\n[T2a] New Hotlist detected! Commencing news sweep...")
                 cycle_start = time.time()
                 last_processed_hash = current_hash
                 
@@ -120,7 +127,7 @@ async def main():
                         # Save news data to Redis for the Dashboard
                         pipeline.set(f"news:{symbol}", json.dumps(articles), ex=NEWS_EXPIRY)
                         
-                        # Push symbol to the T3 Sentiment Queue so the LLM knows what to read next
+                        # Push symbol to the T2b Sentiment Queue so FinBERT knows what to read next
                         pipeline.rpush("sentiment:queue", symbol)
                     else:
                         print(f"  -> {symbol:<15} | No recent news found")
@@ -129,11 +136,11 @@ async def main():
                 
                 elapsed = time.time() - cycle_start
                 print("-" * 60)
-                print(f"[T2] Sweep complete in {elapsed:.2f}s. Fetched news for {valid_news_count}/{len(symbols)} stocks.")
-                print(f"[T2] Pushed {valid_news_count} symbols to T3 Sentiment Queue. Idling...\n")
+                print(f"[T2a] Sweep complete in {elapsed:.2f}s. Fetched news for {valid_news_count}/{len(symbols)} stocks.")
+                print(f"[T2a] Pushed {valid_news_count} symbols to T2b FinBERT Queue. Idling...\n")
                 
         except KeyboardInterrupt:
-            print("\n[T2] Terminal 2 process stopped by user.")
+            print("\n[T2a] Scraper Agent process stopped by user.")
         finally:
             await r.aclose()
 

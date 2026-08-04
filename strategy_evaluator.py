@@ -1,12 +1,8 @@
 """
-strategy_evaluator.py - Terminal 5 (lightweight): Signal Outcome Tracker
+strategy_evaluator.py - Terminal 5: Signal Outcome Tracker & Statistical Gate
 --------------------------------------------------------------------------
-Not a full backtester - this is the minimum needed to find out whether T3's
-signals actually have any edge before T4 (risk/sizing) or T6 (execution)
-touch real money. It periodically walks every signal Terminal 3 has ever
-logged (signal:{symbol}:{timestamp}, indexed in signal_log_index) and, for
-each pending 1-day / 3-day / 7-day horizon that's now due, fetches the
-current price and records the % return since the signal fired.
+Tracks resolved 1-day / 3-day / 7-day signal outcomes and enforces a 
+statistical sample size minimum to prevent false confidence from small samples.
 """
 
 import asyncio
@@ -20,8 +16,9 @@ import redis.asyncio as aioredis
 
 REDIS_HOST = "localhost"
 REDIS_PORT = 6379
-CHECK_INTERVAL_SECONDS = 900  # 15 minutes - outcomes resolve over days, no need to poll harder
+CHECK_INTERVAL_SECONDS = 900  # 15 minutes
 HORIZONS_SECONDS = {"1d": 86400, "3d": 3 * 86400, "7d": 7 * 86400}
+MIN_SAMPLE_SIZE = 30          # Minimum resolved outcomes required for statistical significance
 
 
 class SuppressStderr:
@@ -52,6 +49,51 @@ async def fetch_current_price(symbol: str):
                 return None
 
     return await asyncio.to_thread(_fetch)
+
+
+async def calculate_strategy_statistics(r: aioredis.Redis, all_keys: list):
+    """Aggregates resolved signals to evaluate win-rate with sample size warnings."""
+    resolved_trades = []
+
+    for key in all_keys:
+        raw = await r.get(key)
+        if not raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+
+        # Check if the 1d horizon is resolved (used as our benchmark horizon)
+        outcome_1d = entry.get("outcomes", {}).get("1d")
+        if isinstance(outcome_1d, (int, float)):
+            resolved_trades.append({
+                "symbol": entry.get("symbol"),
+                "signal": entry.get("trading_signal"),
+                "return_1d": outcome_1d
+            })
+
+    total_resolved = len(resolved_trades)
+    
+    print("\n" + "="*50)
+    print(f"STATISTICAL PERFORMANCE REPORT (Total Resolved: {total_resolved})")
+    print("="*50)
+
+    if total_resolved < MIN_SAMPLE_SIZE:
+        print(f" [!] STATISTICAL WARNING: Sample size is too small ({total_resolved}/{MIN_SAMPLE_SIZE}).")
+        print("     Win rate and metrics are currently driven by random noise.")
+        print("     Do not scale capital or alter core rules until sample size is met.")
+    else:
+        # Calculate Win Rate for BUY signals over 1-day horizon
+        buy_trades = [t for t in resolved_trades if t["signal"] == "BUY"]
+        if buy_trades:
+            wins = len([t for t in buy_trades if t["return_1d"] > 0])
+            win_rate = (wins / len(buy_trades)) * 100
+            print(f" -> BUY Signal Win Rate (1d horizon): {win_rate:.1f}% over {len(buy_trades)} trades.")
+        else:
+            print(" -> No resolved BUY signals found for win rate calculation.")
+            
+    print("="*50 + "\n")
 
 
 async def main():
@@ -122,6 +164,9 @@ async def main():
                 print(f"[T5] Checked {checked} pending outcomes, updated {updated} signal records.")
             else:
                 print(f"[T5] {len(all_keys)} signals tracked total - none due for a new outcome check yet. Idling...")
+
+            # Run the statistical validation report each cycle
+            await calculate_strategy_statistics(r, all_keys)
 
             await asyncio.sleep(CHECK_INTERVAL_SECONDS)
 

@@ -1,32 +1,33 @@
 """
-app.py - Terminal 0: Command & Control Dashboard
---------------------------------------------------
+app.py - Terminal 0: Command & Control Dashboard (Integrated with Kotak Neo & Live Data)
+------------------------------------------------------------------------------------
 Manages T1 through T6 as real subprocesses, streams live console output, 
 and surfaces:
   - Paper Wallet & Live Trade Ledger (T4 / T6)
-  - Active Holdings & Live PnL Status (T6)
+  - Active Holdings, Real-Time Asset Values vs. Invested Cost, and Live PnL Status (T6)
   - T1 Hotlist
   - Signal Track Record (T3 x T5)
-  - Per-Stock Search Modal
-
-Run with:
-    pip install fastapi uvicorn "redis>=5"
-    python app.py
+  - Per-Stock Search Modal & Kotak Neo Session Status / Live Broker Quotes
 """
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import time
+import csv
 
 import redis.asyncio as aioredis
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
+# Import Kotak Neo client SDK components
+from kotak_api import InstrumentSearch, KotakAPIError, KotakNeoClient, PublicHistoricalData
+
 # --------------------------------------------------------------------------
-# CONFIG
+# CONFIG & KOTAK CREDENTIALS
 # --------------------------------------------------------------------------
 REDIS_HOST = "localhost"
 REDIS_PORT = 6379
@@ -34,6 +35,20 @@ DASHBOARD_PORT = 8080
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MAX_LOG_LINES = 300
+
+# Hardcoded or configured credentials for local instance
+CONSUMER_KEY = "782e551d-a5ee-4f8a-9d33-9b5d7f34333c"
+MOBILE_NUMBER = "+918334906283"
+UCC = "W1PFG"
+MPIN = "180506"
+ENVIRONMENT = "prod"
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("app")
+
+# Initialize Kotak Singleton and Instrument Search
+neo_client = KotakNeoClient(consumer_key=CONSUMER_KEY, ucc=UCC, environment=ENVIRONMENT)
+instrument_search = InstrumentSearch()
 
 WORKERS = {
     "quant": {"label": "Terminal 1 - Quant Agent", "script": "quant_agent.py"},
@@ -44,7 +59,7 @@ WORKERS = {
     "execution": {"label": "Terminal 6 - Execution Agent", "script": "execution_agent.py"}
 }
 
-app = FastAPI(title="Quant Command & Control Desk")
+app = FastAPI(title="Quant Command & Control Desk with Kotak Neo")
 
 worker_states = {wid: False for wid in WORKERS}
 worker_logs = {wid: [] for wid in WORKERS}
@@ -199,8 +214,89 @@ def compute_signal_stats(signals):
 
 
 # --------------------------------------------------------------------------
-# API ROUTES
+# INSTRUMENT TOKEN CACHING LOGIC
 # --------------------------------------------------------------------------
+async def sync_tradable_universe_tokens():
+    """Loads all NSE cash segment instrument tokens from nse_instruments.csv directly into Redis."""
+    r = await get_redis()
+    
+    csv_path = "nse_instruments.csv"
+    if not os.path.exists(csv_path):
+        csv_path = "nse_instruments.csv"
+        if not os.path.exists(csv_path):
+            logger.error("Failed to sync tokens: nse_instruments.csv not found.")
+            return
+
+    try:
+        filtered_tokens = {}
+        with open(csv_path, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                exch_seg = row.get("pExchSeg", "").strip().lower()
+                trd_symbol = row.get("pTrdSymbol", "").strip().upper()
+                token_id = row.get("pSymbol", "").strip()
+                
+                # Filter strictly for NSE cash segment entries
+                if exch_seg == "nse_cm" and trd_symbol and token_id:
+                    # Clean up symbol formatting to match your holdings (e.g. RELIANCE-EQ)
+                    base_symbol = trd_symbol.replace("-EQ", "").strip()
+                    formatted_key = f"{base_symbol}-EQ"
+                    
+                    filtered_tokens[formatted_key] = token_id
+
+        if filtered_tokens:
+            await r.delete("system:instrument_tokens")
+            await r.hset("system:instrument_tokens", mapping=filtered_tokens)
+            logger.info(f"Successfully loaded {len(filtered_tokens)} NSE instrument tokens into Redis.")
+        else:
+            logger.warning("CSV parsed, but no valid nse_cm tokens were found.")
+            
+    except Exception as e:
+        logger.error(f"Failed to parse local nse_instruments.csv: {e}")
+
+# --------------------------------------------------------------------------
+# API ROUTES (INCLUDES KOTAK NEO AUTH & LIVE DATA)
+# --------------------------------------------------------------------------
+@app.post("/api/login")
+async def api_login(request: Request):
+    """Step-by-step TOTP login for Kotak Neo session state."""
+    body = await request.json()
+    totp = str(body.get("totp", "")).strip()
+    if not totp or not totp.isdigit() or len(totp) != 6:
+        return JSONResponse({"success": False, "error": "Enter the 6-digit TOTP code."}), 400
+
+    try:
+        neo_client.start_login(mobile_number=MOBILE_NUMBER, ucc=UCC, totp=totp)
+        neo_client.confirm_mpin(mpin=MPIN)
+        
+        # Immediately filter and cache instrument tokens for the Execution Agent
+        await sync_tradable_universe_tokens()
+        
+    except KotakAPIError as e:
+        logger.warning("Kotak login failed: %s", e)
+        return JSONResponse({"success": False, "error": str(e)}), 401
+    except Exception as e:
+        logger.exception("Unexpected login error")
+        return JSONResponse({"success": False, "error": f"Unexpected error during login: {e}"}, 500)
+    await (await get_redis()).set("system:pending_totp", totp, ex=120)
+    return {"success": True, "ucc": UCC}
+
+
+@app.post("/api/logout")
+async def api_logout():
+    neo_client.logout()
+    return {"success": True}
+
+
+@app.get("/api/session/status")
+async def api_session_status():
+    return {
+        "authenticated": neo_client.authenticated,
+        "ucc": neo_client.ucc,
+        "login_time": neo_client.login_time.isoformat() if neo_client.login_time else None,
+    }
+
+
 @app.post("/toggle/{worker_id}")
 async def toggle_worker(worker_id: str):
     if worker_id not in WORKERS:
@@ -236,12 +332,13 @@ async def get_state():
             for wid, cfg in WORKERS.items()
         },
         "hotlist": hotlist,
+        "kotak_authenticated": neo_client.authenticated
     }
 
 
 @app.get("/api/wallet")
 async def get_wallet():
-    """Returns paper wallet balance, invested capital, and recent ledger entries."""
+    """Returns paper wallet balance, invested capital, total equity, and ledger."""
     r = await get_redis()
     wallet = await r.hgetall("portfolio:wallet")
     if not wallet:
@@ -250,55 +347,103 @@ async def get_wallet():
     
     available = float(wallet.get("available_cash", 100000.0))
     invested = 0.0
+    current_asset_value = 0.0
+
     active_symbols = await r.smembers("risk:active_positions")
     for sym in active_symbols:
         pos = await r.hgetall(f"portfolio:position:{sym}")
         if pos:
-            invested += float(pos.get("quantity", 0)) * float(pos.get("entry_price", 0))
+            qty = int(pos.get("quantity", 0))
+            entry_p = float(pos.get("entry_price", 0))
+            invested += qty * entry_p
+            
+            # Fetch current live price if available from Redis quant cache or Kotak
+            quant_data = await r.hgetall(f"quant:{sym}") or {}
+            curr_p = float(quant_data.get("close", entry_p))
+            current_asset_value += qty * curr_p
     
-    ledger_raw = await r.lrange("portfolio:ledger", 0, 19)  # Last 20 trade receipts
+    ledger_raw = await r.lrange("portfolio:ledger", 0, 19)
     ledger = [json.loads(l) for l in ledger_raw]
     
+    total_equity = available + current_asset_value
     return {
         "available": available,
         "invested": invested,
-        "total_equity": available + invested,
+        "current_asset_value": current_asset_value,
+        "total_equity": total_equity,
         "ledger": ledger
     }
 
 
 @app.get("/api/holdings")
 async def get_holdings():
-    """Returns active portfolio open positions monitored by Terminal 6."""
     r = await get_redis()
-    holdings = []
-    try:
-        active_symbols = await r.smembers("risk:active_positions")
-        for sym in active_symbols:
-            pos = await r.hgetall(f"portfolio:position:{sym}")
-            if not pos:
-                continue
+    
+    position_keys = await r.keys("portfolio:position:*")
+    if not position_keys:
+        return {"holdings": []}
+
+    positions = []
+    for key in position_keys:
+        pos = await r.hgetall(key)
+        if pos:
+            positions.append(pos)
+
+    live_prices = {}
+
+    if neo_client.authenticated:
+        for pos in positions:
+            raw_symbol = pos.get("symbol", "") # e.g. "SUPRAJIT-EQ"
+            base_symbol = raw_symbol.split("-")[0].strip().upper()
             
-            quant_data = await r.hgetall(f"quant:{sym}") or {}
-            curr_price = float(quant_data.get("close", pos.get("entry_price", 0.0)))
-            entry_price = float(pos.get("entry_price", 0.0))
+            # Try fetching token with and without '-EQ' suffix from Redis
+            token = await r.hget("system:instrument_tokens", raw_symbol)
+            if not token:
+                token = await r.hget("system:instrument_tokens", f"{base_symbol}-EQ")
+            if not token:
+                token = await r.hget("system:instrument_tokens", base_symbol)
 
-            pnl_pct = 0.0
-            if entry_price > 0:
-                pnl_pct = round(((curr_price - entry_price) / entry_price) * 100.0, 2)
+            if token:
+                try:
+                    quote = await asyncio.to_thread(neo_client.get_quote, str(token), "nse_cm")
+                    if quote and quote.get("ltp"):
+                        live_prices[raw_symbol] = float(quote["ltp"])
+                except Exception as e:
+                    print(f"[Live Quote Error] {raw_symbol} (Token: {token}): {e}")
+            else:
+                print(f"[Token Missing] No Redis token found for symbol: {raw_symbol} (tried base: {base_symbol})")
 
-            holdings.append({
-                "symbol": sym,
-                "quantity": int(pos.get("quantity", 0)),
-                "entry_price": entry_price,
-                "current_price": curr_price,
-                "stop_loss": float(pos.get("stop_loss", 0.0)),
-                "take_profit": float(pos.get("take_profit", 0.0)),
-                "pnl_pct": pnl_pct,
-                "opened_at": float(pos.get("opened_at", 0.0))
-            })
-    except Exception as e:
-        return {"error": str(e), "holdings": []}
+    holdings = []
+    for pos in positions:
+        sym = pos["symbol"]
+        entry_price = float(pos.get("entry_price", 0.0))
+        qty = int(pos.get("quantity", 0))
+        
+        if sym in live_prices:
+            current_price = live_prices[sym]
+            price_source = "KOTAK_LIVE"
+        else:
+            cached_close = await r.hget(f"quant:{sym}", "close")
+            current_price = float(cached_close) if cached_close else entry_price
+            price_source = "YFINANCE_FALLBACK"
+
+        invested_val = round(entry_price * qty, 2)
+        current_val = round(current_price * qty, 2)
+        pnl_pct = round(((current_price - entry_price) / entry_price) * 100.0, 2) if entry_price > 0 else 0.0
+
+        holdings.append({
+            "symbol": sym,
+            "quantity": qty,
+            "entry_price": entry_price,
+            "current_price": round(current_price, 2),
+            "invested_value": invested_val,
+            "current_asset_value": current_val,
+            "stop_loss": float(pos.get("stop_loss", 0.0)),
+            "take_profit": float(pos.get("take_profit", 0.0)),
+            "pnl_pct": pnl_pct,
+            "opened_at": float(pos.get("opened_at", 0.0)),
+            "price_source": price_source
+        })
 
     return {"holdings": holdings}
 
@@ -355,14 +500,14 @@ async def dashboard():
 
 
 # --------------------------------------------------------------------------
-# FRONTEND
+# FRONTEND DASHBOARD HTML (ENHANCED WITH ASSET VALUE COMPARISON & KOTAK LOGIN)
 # --------------------------------------------------------------------------
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Quant Command &amp; Control Desk</title>
+<title>Quant Command &amp; Control Desk with Kotak Neo</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <script>
   tailwind.config = {
@@ -394,7 +539,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="w-8 h-8 rounded-lg bg-accent/10 border border-accent/30 flex items-center justify-center">
       <i class="ph-fill ph-terminal-window text-accent text-base"></i>
     </div>
-    <span class="font-bold text-white tracking-tight">Quant Command &amp; Control Desk</span>
+    <span class="font-bold text-white tracking-tight">Quant Desk &amp; Kotak Neo Integration</span>
   </div>
 
   <div class="relative flex-1 max-w-md ml-4">
@@ -405,6 +550,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 
   <div class="flex-1"></div>
+
+  <!-- KOTAK NEO LOGIN STATUS / BUTTON -->
+  <div id="kotak-auth-widget" class="flex items-center gap-2">
+    <div id="kotak-status-pill" class="flex items-center gap-2 bg-surface2 border border-border rounded-full px-3 py-1.5 text-xs text-gray-400">
+      <span id="kotak-dot" class="w-2 h-2 rounded-full bg-gray-600"></span>
+      <span id="kotak-text">Kotak Logged Out</span>
+    </div>
+    <button id="kotak-login-btn" onclick="openLoginModal()" class="bg-accent text-white text-xs font-semibold px-3 py-1.5 rounded-lg hover:bg-accent/80 transition">
+      Login (TOTP)
+    </button>
+  </div>
+
   <div id="redis-status" class="flex items-center gap-2 bg-surface2 border border-border rounded-full px-3 py-1.5 text-xs text-gray-400">
     <span id="redis-dot" class="w-2 h-2 rounded-full bg-gray-600"></span>
     <span id="redis-text">Checking Redis…</span>
@@ -426,7 +583,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <span id="wallet-cash" class="font-bold text-buy mono text-sm">₹0.00</span>
         </div>
         <div>
-          <span class="text-gray-500 block">Invested</span>
+          <span class="text-gray-500 block">Invested Cost</span>
           <span id="wallet-invested" class="font-bold text-accent mono text-sm">₹0.00</span>
         </div>
       </div>
@@ -447,10 +604,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <!-- WORKER CONTROL CARDS -->
   <div id="worker-cards" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4"></div>
 
-  <!-- ACTIVE HOLDINGS (T6) -->
+  <!-- ACTIVE HOLDINGS (T6) WITH ASSET VALUE COMPARISON -->
   <div class="bg-surface border border-border rounded-2xl p-4">
     <div class="flex items-center justify-between mb-3">
-      <span class="text-xs font-semibold uppercase tracking-wider text-gray-500">Active Portfolio Holdings (Terminal 6)</span>
+      <span class="text-xs font-semibold uppercase tracking-wider text-gray-500">Active Portfolio Holdings (Terminal 6) — Asset Value vs Invested Cost</span>
       <button onclick="loadHoldings()" class="text-xs text-gray-500 hover:text-white flex items-center gap-1">
         <i class="ph ph-arrow-clockwise"></i> Refresh
       </button>
@@ -464,8 +621,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <tr class="text-left text-xs uppercase tracking-wider text-gray-500 border-b border-border">
             <th class="py-2 pr-4">Symbol</th>
             <th class="py-2 pr-4">Qty</th>
-            <th class="py-2 pr-4">Entry ₹</th>
-            <th class="py-2 pr-4">Current ₹</th>
+            <th class="py-2 pr-4">Invested Value (₹)</th>
+            <th class="py-2 pr-4">Current Asset Value (₹)</th>
             <th class="py-2 pr-4">Live PnL %</th>
             <th class="py-2 pr-4">Stop Loss ₹</th>
             <th class="py-2 pr-4">Take Profit ₹</th>
@@ -527,6 +684,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
 </main>
 
+<!-- KOTAK NEO LOGIN MODAL -->
+<div id="login-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center px-4 bg-black/70 backdrop-blur-sm">
+  <div class="bg-surface border border-border rounded-2xl w-full max-w-sm p-6 fade-in">
+    <div class="flex items-center justify-between mb-4">
+      <h3 class="font-bold text-white text-base">Kotak Neo Authentication</h3>
+      <button onclick="closeLoginModal()" class="text-gray-500 hover:text-white"><i class="ph-bold ph-x text-lg"></i></button>
+    </div>
+    <p class="text-xs text-gray-400 mb-4">Enter your 6-digit TOTP code to establish a live trading session for today.</p>
+    <div class="space-y-3">
+      <input id="totp-input" type="text" maxlength="6" placeholder="Enter 6-digit TOTP" class="w-full bg-surface2 border border-border rounded-xl px-4 py-2.5 text-center tracking-widest text-lg text-white mono focus:outline-none focus:border-accent">
+      <button onclick="submitKotakLogin()" class="w-full bg-accent hover:bg-accent/80 text-white font-semibold py-2.5 rounded-xl transition text-sm">Authenticate Session</button>
+      <div id="login-msg" class="text-xs text-center text-red-400"></div>
+    </div>
+  </div>
+</div>
+
 <!-- STOCK DETAIL MODAL -->
 <div id="detail-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center px-4 bg-black/60 backdrop-blur-sm">
   <div class="bg-surface border border-border rounded-2xl w-full max-w-lg p-6 fade-in max-h-[85vh] overflow-y-auto">
@@ -553,17 +726,19 @@ function workerCardHtml(wid) {
                 class="text-xs font-semibold px-3 py-1 rounded-lg transition bg-buy text-black shrink-0">Start</button>
       </div>
       <div id="log-${wid}" class="log-box border border-border rounded-lg p-3 h-40 overflow-y-auto text-xs mono text-gray-400 space-y-0.5"></div>
-    </div>`;
+    `;
 }
 
 document.addEventListener('DOMContentLoaded', () => {
   const container = document.getElementById('worker-cards');
   WORKER_IDS.forEach(wid => { container.innerHTML += workerCardHtml(wid); });
   pollState();
+  checkSessionStatus();
   loadWallet();
   loadHoldings();
   loadSignals();
   setInterval(pollState, 2000);
+  setInterval(checkSessionStatus, 10000);
   setInterval(loadWallet, 4000);
   setInterval(loadHoldings, 5000);
   setInterval(loadSignals, 15000);
@@ -586,6 +761,58 @@ document.addEventListener('DOMContentLoaded', () => {
 async function toggleWorker(wid) {
   await fetch(`/toggle/${wid}`, { method: 'POST' });
   pollState();
+}
+
+async function checkSessionStatus() {
+  try {
+    const res = await fetch('/api/session/status');
+    const data = await res.json();
+    const dot = document.getElementById('kotak-dot');
+    const text = document.getElementById('kotak-text');
+    const btn = document.getElementById('kotak-login-btn');
+    if (data.authenticated) {
+      dot.className = 'w-2 h-2 rounded-full bg-buy pulse-dot';
+      text.textContent = `Kotak Connected (${data.ucc})`;
+      btn.textContent = 'Logout';
+      btn.onclick = logoutKotak;
+    } else {
+      dot.className = 'w-2 h-2 rounded-full bg-gray-600';
+      text.textContent = 'Kotak Logged Out';
+      btn.textContent = 'Login (TOTP)';
+      btn.onclick = openLoginModal;
+    }
+  } catch(e) {}
+}
+
+function openLoginModal() { document.getElementById('login-modal').classList.remove('hidden'); }
+function closeLoginModal() { document.getElementById('login-modal').classList.add('hidden'); document.getElementById('login-msg').textContent = ''; }
+
+async function submitKotakLogin() {
+  const totp = document.getElementById('totp-input').value.trim();
+  const msg = document.getElementById('login-msg');
+  msg.textContent = '';
+  if (totp.length !== 6) { msg.textContent = 'Enter a valid 6-digit TOTP.'; return; }
+  try {
+    const res = await fetch('/api/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({totp})
+    });
+    const data = await res.json();
+    if (data.success) {
+      closeLoginModal();
+      checkSessionStatus();
+    } else {
+      msg.textContent = data.error || 'Login failed.';
+    }
+  } catch(e) {
+    msg.textContent = 'Network error during login.';
+  }
+}
+
+async function logoutKotak() {
+  await fetch('/api/logout', {method: 'POST'});
+  checkSessionStatus();
 }
 
 async function pollState() {
@@ -658,7 +885,7 @@ async function loadWallet() {
           </tr>`;
       }).join('');
     }
-  } catch (e) { /* ignore network error */ }
+  } catch (e) {}
 }
 
 async function loadHoldings() {
@@ -666,7 +893,7 @@ async function loadHoldings() {
     const res = await fetch('/api/holdings');
     const data = await res.json();
     renderHoldings(data.holdings);
-  } catch (e) { /* ignore network error */ }
+  } catch (e) {}
 }
 
 function renderHoldings(holdings) {
@@ -685,8 +912,8 @@ function renderHoldings(holdings) {
     <tr class="border-b border-border hover:bg-surface2 cursor-pointer" onclick="showDetail('${h.symbol}')">
       <td class="py-2 pr-4 text-white font-semibold">${escapeHtml(h.symbol.replace('-EQ', ''))}</td>
       <td class="py-2 pr-4 text-gray-300">${h.quantity}</td>
-      <td class="py-2 pr-4">₹${Number(h.entry_price).toFixed(2)}</td>
-      <td class="py-2 pr-4">₹${Number(h.current_price).toFixed(2)}</td>
+      <td class="py-2 pr-4 text-accent font-mono">₹${Number(h.invested_value).toFixed(2)} <span class="text-xs text-gray-500">(₹${Number(h.entry_price).toFixed(2)})</span></td>
+      <td class="py-2 pr-4 text-white font-mono font-bold">₹${Number(h.current_asset_value).toFixed(2)} <span class="text-xs text-gray-500">(₹${Number(h.current_price).toFixed(2)})</span></td>
       <td class="py-2 pr-4 font-bold ${pnlCls}">${h.pnl_pct >= 0 ? '+' : ''}${Number(h.pnl_pct).toFixed(2)}%</td>
       <td class="py-2 pr-4 text-sell">₹${Number(h.stop_loss).toFixed(2)}</td>
       <td class="py-2 pr-4 text-buy">₹${Number(h.take_profit).toFixed(2)}</td>
@@ -723,7 +950,7 @@ async function loadSignals() {
     const data = await res.json();
     renderSignalStats(data.stats);
     renderSignals(data.signals);
-  } catch (e) { /* leave last-known state on screen */ }
+  } catch (e) {}
 }
 
 function renderSignalStats(stats) {
@@ -766,7 +993,7 @@ function renderSignals(signals) {
   body.innerHTML = signals.map(s => {
     const when = new Date(s.logged_at * 1000);
     const whenStr = when.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' +
-                    when.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+                  when.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
     return `
     <tr class="border-b border-border hover:bg-surface2 cursor-pointer" onclick="showDetail('${s.symbol}')">
       <td class="py-2 pr-4 text-gray-500">${whenStr}</td>
