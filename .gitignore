@@ -2,3 +2,10 @@
 __pycache__/
 *.pyc
 .env
+
+# Runtime / generated data (do not commit)
+session.json
+nse_instruments.csv
+tradable_universe.json
+market_signals.json
+live_market_news_matrix.json
