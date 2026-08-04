@@ -383,35 +383,86 @@ async def get_holdings():
     if not position_keys:
         return {"holdings": []}
 
-    positions = []
+    # Pipeline all position hgetalls in one round-trip instead of N sequential awaits
+    pos_pipe = r.pipeline()
     for key in position_keys:
-        pos = await r.hgetall(key)
-        if pos:
-            positions.append(pos)
+        pos_pipe.hgetall(key)
+    pos_results = await pos_pipe.execute()
+    positions = [pos for pos in pos_results if pos]
 
     live_prices = {}
 
-    if neo_client.authenticated:
+    if neo_client.authenticated and positions:
+        # Pipeline all token lookups in one round-trip
+        token_pipe = r.pipeline()
+        symbol_lookup_order = []
         for pos in positions:
-            raw_symbol = pos.get("symbol", "") # e.g. "SUPRAJIT-EQ"
+            raw_symbol = pos.get("symbol", "")  # e.g. "SUPRAJIT-EQ"
             base_symbol = raw_symbol.split("-")[0].strip().upper()
-            
-            # Try fetching token with and without '-EQ' suffix from Redis
-            token = await r.hget("system:instrument_tokens", raw_symbol)
-            if not token:
-                token = await r.hget("system:instrument_tokens", f"{base_symbol}-EQ")
-            if not token:
-                token = await r.hget("system:instrument_tokens", base_symbol)
+            token_pipe.hget("system:instrument_tokens", raw_symbol)
+            token_pipe.hget("system:instrument_tokens", f"{base_symbol}-EQ")
+            token_pipe.hget("system:instrument_tokens", base_symbol)
+            symbol_lookup_order.append(raw_symbol)
+        token_results = await token_pipe.execute()
 
+        raw_symbol_to_token = {}
+        for i, raw_symbol in enumerate(symbol_lookup_order):
+            t1, t2, t3 = token_results[i * 3], token_results[i * 3 + 1], token_results[i * 3 + 2]
+            token = t1 or t2 or t3
             if token:
+                raw_symbol_to_token[raw_symbol] = token
+            else:
+                print(f"[Token Missing] No Redis token found for symbol: {raw_symbol}")
+
+        async def _fetch_quotes_fallback(symbol_to_token: dict):
+            """Per-symbol concurrent calls - only used if the single bulk call fails."""
+            async def _fetch_quote(raw_symbol, token):
                 try:
                     quote = await asyncio.to_thread(neo_client.get_quote, str(token), "nse_cm")
                     if quote and quote.get("ltp"):
-                        live_prices[raw_symbol] = float(quote["ltp"])
+                        return raw_symbol, float(quote["ltp"])
                 except Exception as e:
                     print(f"[Live Quote Error] {raw_symbol} (Token: {token}): {e}")
-            else:
-                print(f"[Token Missing] No Redis token found for symbol: {raw_symbol} (tried base: {base_symbol})")
+                return raw_symbol, None
+
+            results = await asyncio.gather(
+                *[_fetch_quote(sym, tok) for sym, tok in symbol_to_token.items()]
+            )
+            return {sym: ltp for sym, ltp in results if ltp is not None}
+
+        if raw_symbol_to_token:
+            token_to_symbol = {}
+            for sym, tok in raw_symbol_to_token.items():
+                token_to_symbol.setdefault(str(tok), sym)  # de-dupe shared tokens, if any
+
+            try:
+                # ONE API call for every holding instead of N calls (concurrent or not) -
+                # avoids any per-second rate limit Kotak's API may enforce.
+                bulk_quotes = await asyncio.to_thread(
+                    neo_client.get_quotes_bulk, list(token_to_symbol.keys()), "nse_cm"
+                )
+                for tok, quote in bulk_quotes.items():
+                    if quote and quote.get("ltp"):
+                        sym = token_to_symbol.get(tok)
+                        if sym:
+                            live_prices[sym] = float(quote["ltp"])
+
+                missing = set(raw_symbol_to_token) - set(live_prices)
+                if missing:
+                    print(f"[Bulk Quote] No row returned for: {', '.join(sorted(missing))}")
+            except Exception as e:
+                print(f"[Bulk Quote Error] Falling back to per-symbol calls: {e}")
+                live_prices.update(await _fetch_quotes_fallback(raw_symbol_to_token))
+
+    # Pipeline the fallback cached-close lookups for any symbol missing a live price
+    fallback_symbols = [pos["symbol"] for pos in positions if pos["symbol"] not in live_prices]
+    fallback_prices = {}
+    if fallback_symbols:
+        fallback_pipe = r.pipeline()
+        for sym in fallback_symbols:
+            fallback_pipe.hget(f"quant:{sym}", "close")
+        fallback_results = await fallback_pipe.execute()
+        fallback_prices = dict(zip(fallback_symbols, fallback_results))
 
     holdings = []
     for pos in positions:
@@ -423,7 +474,7 @@ async def get_holdings():
             current_price = live_prices[sym]
             price_source = "KOTAK_LIVE"
         else:
-            cached_close = await r.hget(f"quant:{sym}", "close")
+            cached_close = fallback_prices.get(sym)
             current_price = float(cached_close) if cached_close else entry_price
             price_source = "YFINANCE_FALLBACK"
 
@@ -740,7 +791,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setInterval(pollState, 2000);
   setInterval(checkSessionStatus, 10000);
   setInterval(loadWallet, 4000);
-  setInterval(loadHoldings, 5000);
+  setInterval(loadHoldings, 2000);
   setInterval(loadSignals, 15000);
 
   const input = document.getElementById('search-input');

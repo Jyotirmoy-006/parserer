@@ -6,7 +6,10 @@ using concurrent XML parsing, and stages the data in Redis for Terminal 2b.
 """
 
 import asyncio
+import csv
 import json
+import os
+import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -19,24 +22,109 @@ REDIS_PORT = 6379
 CONCURRENCY_LIMIT = 10     # Max parallel Google News requests
 NEWS_EXPIRY = 86400        # Keep news in Redis for 24 hours
 MAX_ARTICLES_PER_STOCK = 15 # Increased to 15 headlines for robust FinBERT batch context
+INSTRUMENTS_CSV = "nse_instruments.csv"
+
+# Corporate suffixes stripped when building the search query - the full legal
+# name ("GAIL (India) Limited") rarely appears verbatim in headlines, so we
+# search on the shorter common name instead while still disambiguating from
+# tickers that collide with ordinary English words (PTC, ABB, GAIL, etc.)
+_NAME_SUFFIXES = re.compile(
+    r"\s*\b(limited|ltd\.?|industries|company|corp\.?|corporation)\b\s*$",
+    re.IGNORECASE,
+)
 
 
-def get_google_news_url(symbol: str) -> str:
+def load_company_names(csv_path: str = INSTRUMENTS_CSV) -> dict:
+    """Builds a {base_symbol: company_name} map from nse_instruments.csv so
+    the news query can disambiguate short/generic tickers (e.g. 'PTC', 'ABB')
+    using the real company name instead of just the raw symbol text."""
+    names = {}
+    if not os.path.exists(csv_path):
+        print(f"[T2a Warning] {csv_path} not found - falling back to symbol-only queries.")
+        return names
+
+    try:
+        with open(csv_path, newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                trd_symbol = (row.get("pTrdSymbol") or "").strip().upper()
+                display_name = (row.get("pSymbolName") or row.get("pDesc") or "").strip()
+                if not trd_symbol or not display_name:
+                    continue
+                base_symbol = trd_symbol.replace("-EQ", "").strip()
+                cleaned = _NAME_SUFFIXES.sub("", display_name).strip()
+                if cleaned and base_symbol not in names:
+                    names[base_symbol] = cleaned
+    except Exception as e:
+        print(f"[T2a Warning] Failed to load company names from {csv_path}: {e}")
+
+    return names
+
+
+def get_google_news_url(symbol: str, company_name: str = None) -> str:
     """Formats a Google News RSS URL optimized for Indian NSE stocks."""
-    # Strip the '-EQ' and build a targeted search query
     clean_sym = symbol.split('-')[0]
-    # E.g., "RELIANCE" AND ("NSE" OR "Stock" OR "Share")
-    query = f'"{clean_sym}" (NSE OR stock OR share)'
+
+    if company_name and company_name.upper() != clean_sym.upper():
+        # Match on the ticker OR the real company name - the name alone
+        # disambiguates generic/short tickers (ABB, GAIL, PTC) from
+        # unrelated news that happens to contain the same letters.
+        query = f'("{clean_sym}" OR "{company_name}") (NSE OR BSE OR stock OR share)'
+    else:
+        query = f'"{clean_sym}" (NSE OR stock OR share)'
+
     encoded_query = urllib.parse.quote(query)
     
     # hl=en-IN & gl=IN ensures we get Indian financial news sources
     return f"https://news.google.com/rss/search?q={encoded_query}&hl=en-IN&gl=IN&ceid=IN:en"
 
 
-async def fetch_news_for_stock(symbol: str, session: aiohttp.ClientSession, semaphore: asyncio.Semaphore) -> dict:
+_SOURCE_SUFFIX = re.compile(r"\s*-\s*[^-]+$")  # Google News appends " - Publisher Name"
+_NON_ALNUM = re.compile(r"[^a-z0-9 ]")
+_HTML_TAG = re.compile(r"<[^>]+>")
+
+
+def _clean_description(raw: str, title: str) -> str:
+    """Google News RSS descriptions are often raw HTML (an anchor-wrapped
+    repeat of the title, sometimes a list of related-article links). Strip
+    tags, and drop it entirely if it's just the title again with no new info."""
+    if not raw:
+        return ""
+    text = _HTML_TAG.sub(" ", raw)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text or text.lower() == (title or "").strip().lower():
+        return ""
+    return text
+
+
+def _normalize_for_dedup(title: str) -> str:
+    """Strips the trailing publisher name and punctuation so re-posts of the
+    same wire story (identical headline, different outlet) collapse to one
+    entry instead of being scored by FinBERT multiple times as if they were
+    independent corroborating signals."""
+    stripped = _SOURCE_SUFFIX.sub("", title).strip().lower()
+    return _NON_ALNUM.sub("", stripped).strip()
+
+
+def dedupe_articles(articles: list) -> list:
+    """Drops near-duplicate headlines (same story, different publisher)."""
+    seen = set()
+    unique = []
+    for article in articles:
+        key = _normalize_for_dedup(article.get("title", ""))
+        if key and key not in seen:
+            seen.add(key)
+            unique.append(article)
+    return unique
+
+
+async def fetch_news_for_stock(symbol: str, company_names: dict, session: aiohttp.ClientSession,
+                                semaphore: asyncio.Semaphore) -> dict:
     """Asynchronously fetches and parses RSS news for a single stock."""
     async with semaphore:
-        url = get_google_news_url(symbol)
+        base_symbol = symbol.split('-')[0].strip().upper()
+        company_name = company_names.get(base_symbol)
+        url = get_google_news_url(symbol, company_name)
         articles = []
         
         try:
@@ -51,20 +139,23 @@ async def fetch_news_for_stock(symbol: str, session: aiohttp.ClientSession, sema
                     # Find all <item> tags (articles) and grab the top 15
                     for item in root.findall('.//channel/item')[:MAX_ARTICLES_PER_STOCK]:
                         title = item.findtext('title')
+                        description = item.findtext('description')
                         pub_date = item.findtext('pubDate')
                         link = item.findtext('link')
                         
                         if title:
                             articles.append({
                                 "title": title,
+                                "description": _clean_description(description, title),
                                 "published": pub_date,
                                 "link": link
                             })
-                            
+
         except Exception as e:
             # Silent fail for individual network timeouts
             pass
 
+        articles = dedupe_articles(articles)
         return {"symbol": symbol, "articles": articles}
 
 
@@ -81,6 +172,9 @@ async def main():
     except Exception as e:
         print(f"[T2a FATAL] Cannot connect to Redis: {e}")
         return
+
+    company_names = load_company_names()
+    print(f"[T2a System] Loaded {len(company_names)} company names for query disambiguation.")
 
     semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
     last_processed_hash = None
@@ -110,7 +204,7 @@ async def main():
                 symbols = [stock["symbol"] for stock in hotlist]
                 
                 # 3. Fetch news concurrently for all 50 hotlisted stocks
-                tasks = [fetch_news_for_stock(sym, session, semaphore) for sym in symbols]
+                tasks = [fetch_news_for_stock(sym, company_names, session, semaphore) for sym in symbols]
                 results = await asyncio.gather(*tasks)
                 
                 valid_news_count = 0

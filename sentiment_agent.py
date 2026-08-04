@@ -159,7 +159,16 @@ async def main():
                 continue
 
             news_data = json.loads(raw_news)
-            headlines = [a.get("title", "") for a in news_data if a.get("title")]
+            headlines = []
+            for a in news_data:
+                title = a.get("title", "")
+                if not title:
+                    continue
+                description = a.get("description", "")
+                # Combine title + description for more context per article -
+                # the scraper already drops description when it's just a
+                # repeat of the title, so no redundant text here.
+                headlines.append(f"{title}. {description}" if description else title)
 
             analysis = await evaluate_sentiment_fast(symbol, headlines)
             if not analysis:

@@ -244,7 +244,60 @@ class KotakNeoClient:
             raise KotakAPIError("Kotak Neo returned no quote data for this instrument.")
 
         logger.debug("RAW QUOTE ROW for token %s: %s", instrument_token, row)
+        return self._parse_quote_row(row)
 
+    def get_quotes_bulk(self, tokens: list, exchange_segment: str = "nse_cm") -> dict:
+        """
+        Fetches live quotes for MULTIPLE instruments in a single API call instead of
+        one call per token. Cuts N round-trips down to 1, and avoids any risk of
+        per-second rate-limiting that firing N calls (even concurrently) could hit.
+
+        Returns {token: parsed_quote_dict}. A token missing from the result means
+        Kotak didn't return a row for it (caller should fall back for that symbol only).
+
+        NOTE: Kotak's documented response doesn't confirm a per-row token field, so
+        rows are matched back to tokens by list order (the response is expected to
+        preserve the request order, per typical broker API behavior). If the
+        returned row count doesn't match the requested token count, we bail out
+        entirely (raise) rather than risk mismatching a price to the wrong symbol -
+        the caller should fall back to per-token calls in that case.
+        """
+        if not self.authenticated:
+            raise KotakAPIError("Not logged in to Kotak Neo.")
+        if not tokens:
+            return {}
+
+        try:
+            resp = self.client.quotes(
+                instrument_tokens=[
+                    {"instrument_token": str(t), "exchange_segment": exchange_segment} for t in tokens
+                ],
+                quote_type="all",
+            )
+        except Exception as e:
+            raise KotakAPIError(f"Bulk live quote request failed: {e}")
+
+        rows = self._unwrap_list(resp)
+        logger.debug("RAW BULK QUOTE ROWS for %d tokens: %d rows returned", len(tokens), len(rows))
+
+        if len(rows) != len(tokens):
+            raise KotakAPIError(
+                f"Bulk quote row count ({len(rows)}) did not match requested token count "
+                f"({len(tokens)}) - refusing to guess the mapping."
+            )
+
+        results = {}
+        for token, row in zip(tokens, rows):
+            if not isinstance(row, dict):
+                continue
+            try:
+                results[str(token)] = self._parse_quote_row(row)
+            except Exception as e:
+                logger.debug("Failed to parse bulk quote row for token %s: %s", token, e)
+        return results
+
+    @staticmethod
+    def _parse_quote_row(row: dict) -> dict:
         ohlc = row.get("ohlc") if isinstance(row.get("ohlc"), dict) else {}
 
         ltp = _to_float(_first_present(row, LTP_KEYS))
@@ -295,6 +348,23 @@ class KotakNeoClient:
                 return data
             return resp
         return None
+
+    @staticmethod
+    def _unwrap_list(resp):
+        """Same normalization as _unwrap_single but returns the full row list."""
+        if resp is None:
+            return []
+        if isinstance(resp, list):
+            return resp
+        if isinstance(resp, dict):
+            data = resp.get("data")
+            if isinstance(data, list):
+                return data
+            if isinstance(data, dict):
+                return [data]
+            return [resp]
+        return []
+
 
 
 class PublicHistoricalData:
