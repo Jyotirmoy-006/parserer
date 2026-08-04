@@ -13,15 +13,15 @@ The system is composed of **6 autonomous agents (Terminals)** that form a data p
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
 │                    TERMINAL 0 — Command & Control                    │
-│              FastAPI Dashboard (localhost:8080)                       │
+│              FastAPI Dashboard (localhost:8080)                      │
 │    Manages all agents · Live UI · Kotak Neo Login · Search Modal     │
 └───────────┬──────────────┬──────────────┬──────────────┬─────────────┘
             │              │              │              │
      ┌──────▼──────┐ ┌────▼────┐  ┌──────▼──────┐ ┌────▼────────┐
-     │ Terminal 1  │ │Terminal 2│  │ Terminal 3  │ │ Terminal 5   │
-     │ Quant Agent │→│  News   │→ │  Sentiment  │ │  Strategy    │
-     │ (Scanner)   │ │ Scraper │  │   Agent     │ │  Evaluator   │
-     └─────────────┘ └─────────┘  └──────┬──────┘ └──────────────┘
+     │ Terminal 1  │ │Terminal2│  │ Terminal 3  │ │ Terminal 5  │
+     │ Quant Agent │→│  News   │→ │  Sentiment  │ │  Strategy   │
+     │ (Scanner)   │ │ Scraper │  │   Agent     │ │  Evaluator  │
+     └─────────────┘ └─────────┘  └──────┬──────┘ └─────────────┘
                                          │
                                   ┌──────▼──────┐
                                   │ Terminal 4  │
