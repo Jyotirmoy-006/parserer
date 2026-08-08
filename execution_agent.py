@@ -21,6 +21,7 @@ import time
 
 import redis.asyncio as aioredis
 from kotak_api import KotakNeoClient, KotakAPIError
+from config import CONSUMER_KEY, MOBILE_NUMBER, UCC, MPIN, ENVIRONMENT
 
 # --- CONFIGURATION ---
 REDIS_HOST = "localhost"
@@ -29,12 +30,8 @@ POSITION_CHECK_INTERVAL = 30       # Check open positions every 30 seconds
 MAX_DAILY_DRAWDOWN_PCT = 5.0       # Stop trading if account loses 5% in a day
 SLIPPAGE_PCT = 0.1                 # Simulated bid/ask crossing cost per trade leg
 
-# Kotak Credentials (Must match app.py)
-CONSUMER_KEY = "782e551d-a5ee-4f8a-9d33-9b5d7f34333c"
-MOBILE_NUMBER = "+918334906283"
-UCC = "W1PFG"
-MPIN = "180506"
-ENVIRONMENT = "prod"
+# Kotak credentials now come from config.py (.env-backed) instead of being
+# hardcoded here - see config.py's docstring for setup.
 
 # Initialize Kotak Client (Independent T6 instance)
 neo_client = KotakNeoClient(consumer_key=CONSUMER_KEY, ucc=UCC, environment=ENVIRONMENT)
@@ -93,17 +90,13 @@ async def fetch_live_price(symbol: str, r: aioredis.Redis):
     token_key = f"{base}-EQ"
 
     token = await r.hget("system:instrument_tokens", token_key)
-    print(f"[T6 DEBUG] symbol={symbol} token={token} authenticated={neo_client.authenticated}")
     if token and neo_client.authenticated:
         try:
             quote = await asyncio.to_thread(neo_client.get_quote, str(token), "nse_cm")
-            print(f"[T6 DEBUG] quote result: {quote}") 
             if quote and quote.get("ltp"):
                 return float(quote["ltp"])
         except Exception as e:
-            import traceback
             print(f"[T6 Quote Warning] API fetch failed for {symbol}: {e}")
-            traceback.print_exc()
 
     return await fetch_yf_price(symbol)
 

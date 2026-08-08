@@ -23,7 +23,7 @@ REDIS_HOST = "localhost"
 REDIS_PORT = 6379
 
 # Capital & Portfolio Risk Settings
-TOTAL_PORTFOLIO_CAPITAL = 100000.0  # Total trading account balance in INR
+TOTAL_PORTFOLIO_CAPITAL = 15000.0  # Total trading account balance in INR
 MAX_RISK_PER_TRADE_PCT = 1.0        # Max portfolio percentage to risk on a single trade (1%)
 MAX_POSITION_CAPITAL_PCT = 5.0     # Max portfolio percentage allocated to a single position (10%)
 MAX_OPEN_POSITIONS = 20             # Max concurrent open positions

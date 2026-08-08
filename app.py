@@ -36,12 +36,9 @@ DASHBOARD_PORT = 8080
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MAX_LOG_LINES = 300
 
-# Hardcoded or configured credentials for local instance
-CONSUMER_KEY = "782e551d-a5ee-4f8a-9d33-9b5d7f34333c"
-MOBILE_NUMBER = "+918334906283"
-UCC = "W1PFG"
-MPIN = "180506"
-ENVIRONMENT = "prod"
+# Kotak credentials now come from config.py (.env-backed) instead of being
+# hardcoded here - see config.py's docstring for setup.
+from config import CONSUMER_KEY, MOBILE_NUMBER, UCC, MPIN, ENVIRONMENT
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("app")
